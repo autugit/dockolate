@@ -556,7 +556,7 @@ struct CatalogEntry {
     var hidden: Bool = false
     /// 命中的规则来源（`--explain` 打印，便于用户调规则）
     var classifyEvidence: String = ""
-    /// 数据里指定的归属引擎（托盘名），空则回落到配方/运行时自报
+    /// 数据里指定的归属引擎（引擎分组键），空则回落到配方/运行时自报
     var classifyEngine: String? = nil
 }
 

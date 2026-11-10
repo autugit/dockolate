@@ -4,6 +4,17 @@ All notable changes to Dockolate are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/).
 
+## [1.9.1] — 2026-11-10
+
+### Changed — 界面文案：「托盘」改回「引擎」
+
+- 模型管理器里分组与排序选择器的那一栏，2026-11-04 借了「托盘」这个比喻；用户裁定它该叫**引擎**，
+  已改：排序选择器变成「引擎：调用次数 / 引擎：名称」，组标题仍是「引擎名 · N 个 · 常驻 X GB」，
+  没有归属的进「未绑定引擎」组。
+- 代码标识符同步改名（`TraySort` → `EngineSort`、`traySort` → `engineSort`、`trays` → `engineGroups`、
+  `trayName` → `engineGroupName` 等），避免比喻继续扩散；`--explain` 的提示文案一起改。
+- UserDefaults 键 `dk.sortTrays` **保持旧名**（改名会丢掉用户已存的排序选择），代码里注明原因。
+
 ## [1.9.0] — 2026-11-10
 
 ### Changed — 内存口径重做：驻留 = footprint，映射（可回收）单列
