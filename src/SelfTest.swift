@@ -59,6 +59,32 @@ final class SelfTest {
         check("实测比估算小时仍按估算（防止加载中读到的半截）", tiny.gb >= 1.0 + 2.0 - 0.001,
               String(format: "%.2f", tiny.gb))
 
+        // 2026-11-10 用户令：实测 > 配方声明 > 启发式。合成数据覆盖两种形态：
+        //   MLX 引擎实测远大于权重（配方按权重写的数偏小）；mmap 引擎实测远小于权重（偏大）。
+        let declaredLoses = MemoryEstimator.estimate(weightsGB: 24, category: .chat,
+                                                     observedGB: 50, declaredGB: 30)
+        eq("实测优先于配方声明", declaredLoses.gb, 50)
+        check("依据标成实测", declaredLoses.basis.contains("实测峰值"), declaredLoses.basis)
+        let moe = MemoryEstimator.estimate(weightsGB: 90, category: .chat, observedGB: 54)
+        eq("MoE（专家留 SSD）按实测算，不按权重 + 开销", moe.gb, 54)
+        let declaredOnly = MemoryEstimator.estimate(weightsGB: 24, category: .chat,
+                                                    observedGB: nil, declaredGB: 30)
+        eq("没实测时才用配方声明", declaredOnly.gb, 30)
+
+        print("== 内存口径（footprint / RSS / 映射）==")
+        // MLX：权重与 KV 在 Metal 里 ⇒ footprint 可以比 RSS 大 —— 旧口径按 RSS 会少算
+        let mlx = MemoryAccounting.split(weightGiB: 24, footprintGiB: 50, rssGiB: 13)
+        eq("MLX：驻留取 footprint", mlx.resident, 50)
+        eq("MLX：没有可回收映射（RSS 反而更小）", mlx.mapped, 0)
+        eq("MLX：驻留已超权重，未载入为 0", mlx.unloaded, 0)
+        // mmap：专家留 SSD，RSS 比 footprint 多出的就是文件缓存里那份（可回收）
+        let mmapCase = MemoryAccounting.split(weightGiB: 90, footprintGiB: 54, rssGiB: 66)
+        eq("mmap：驻留 = footprint", mmapCase.resident, 54)
+        eq("mmap：映射 = RSS − footprint", mmapCase.mapped, 12)
+        eq("mmap：未载入 = 权重 − 驻留 − 映射", mmapCase.unloaded, 24)
+        let noise = MemoryAccounting.split(weightGiB: 2, footprintGiB: 2.0, rssGiB: 2.2)
+        eq("差 < 0.5 GB 视为噪声，不报映射", noise.mapped, 0)
+
         print("== 三色可行性 ==")
         let budget = MemoryBudget(totalGB: 96, usedGB: 42.6, reserveGB: 6)   // 可用 47.4
         eq("可用内存 = 总 − 已用 − 余量", budget.availableGB, 47.4)
@@ -95,19 +121,37 @@ final class SelfTest {
         let splash = SplashLogProfile()
         splash.reset()
         splash.consume("Ready · model · context 256K · http://127.0.0.1:18080")
-        splash.consume("Done · input 4,184 · cached 0 · output 900 · TTFT 3.5s · 74.0 tok/s · 2.1 tok/cycle")
-        splash.consume("Done · input 805 · cached 672 · output 71 · TTFT 0.2s · 48.4 tok/s · 4.1 tok/cycle")
+        // 最后两条是真实行：Splash 1.5 在 output 与 TTFT 之间插了 `tools <n>·<hash>`（还可能带
+        // deduplicated）。曾经按固定顺序写的正则在这里全灭，界面上的请求数 / 输入输出就冻住 ——
+        // 这两条是那次回归的哨兵，别为了「看着干净」把 tools 段删掉。
+        let done: [(line: String, input: Int, output: Int, ttft: Double, rate: Double, cached: Int, dedup: Int)] = [
+            ("Done · input 4,184 · cached 0 · output 900 · TTFT 3.5s · 74.0 tok/s · 2.1 tok/cycle",
+             4184, 900, 3.5, 74.0, 0, 0),
+            ("Done · input 805 · cached 672 · output 71 · TTFT 0.2s · 48.4 tok/s · 4.1 tok/cycle",
+             805, 71, 0.2, 48.4, 672, 0),
+            ("Done · input 1,000 · cached 0 · output 100 · TTFT 1.0s · 50.0 tok/s · 2.0 tok/cycle",
+             1000, 100, 1.0, 50.0, 0, 0),
+            ("Done · input 85,534 · cached 82,304 · output 10,777 · tools 33·170b60fc · TTFT 3.9s · 102.4 tok/s · 3.5 tok/cycle",
+             85534, 10777, 3.9, 102.4, 82304, 0),
+            ("Done · input 76,060 · cached 70,272 · deduplicated 2,048 · output 114 · tools 33·170b60fc · TTFT 6.5s · 153.2 tok/s · 5.1 tok/cycle",
+             76060, 114, 6.5, 153.2, 70272, 2048),
+        ]
         splash.consume("Error · not_found · GET /api/ps")
-        splash.consume("Done · input 1,000 · cached 0 · output 100 · TTFT 1.0s · 50.0 tok/s · 2.0 tok/cycle")
-        eq("请求数", Double(splash.totals.requests), 3)
-        eq("输入 token 合计", Double(splash.totals.tokensIn), 4184 + 805 + 1000)
-        eq("输出 token 合计", Double(splash.totals.tokensOut), 900 + 71 + 100)
+        for d in done { splash.consume(d.line) }
+
+        let expIn = done.reduce(0) { $0 + $1.input }
+        let expOut = done.reduce(0) { $0 + $1.output }
+        let expFresh = done.reduce(0) { $0 + max(0, $1.input - $1.cached - $1.dedup) }
+        let expTtft = done.reduce(0.0) { $0 + $1.ttft }
+        eq("请求数（带 tools 段的行也要算）", Double(splash.totals.requests), Double(done.count))
+        eq("输入 token 合计", Double(splash.totals.tokensIn), Double(expIn))
+        eq("输出 token 合计", Double(splash.totals.tokensOut), Double(expOut))
         // decode = Σoutput ÷ Σ(output ÷ 每请求速率)
         eq("平均 decode（按 token 加权）", splash.totals.decodeTokS ?? 0,
-           1071.0 / (900 / 74.0 + 71 / 48.4 + 100 / 50.0), tol: 0.2)
-        // prefill 只算「新读进来」的 token：4184 + (805-672) + 1000，秒数取 TTFT 之和
+           Double(expOut) / done.reduce(0.0) { $0 + Double($1.output) / $1.rate }, tol: 0.2)
+        // prefill 只算「新读进来」的 token：Σ(input − cached − deduplicated) ÷ ΣTTFT
         eq("平均 prefill（剔除缓存命中）", splash.totals.prefillTokS ?? 0,
-           Double(4184 + 133 + 1000) / (3.5 + 0.2 + 1.0), tol: 0.5)
+           Double(expFresh) / expTtft, tol: 0.5)
 
         print("== Strata /metrics（JSON）解析 ==")
         let json: [String: Any] = [

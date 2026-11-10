@@ -441,8 +441,14 @@ enum ModelClassifier {
 
 enum MemoryEstimator {
     /// 权重 + 开销。开销是启发式：KV / 激活 / 框架常驻，按类别给不同的比例与下限。
-    /// 一旦有实测峰值，直接用实测（权重字节仍然保证下限，防止实测是加载中读到的半截）。
-    static func estimate(weightsGB: Double, category: ModelCategory, observedGB: Double?) -> (gb: Double, basis: String) {
+    ///
+    /// 优先级（2026-11-10 用户令）：**本机实测峰值 > 配方声明 > 权重+开销启发式**。
+    /// 实测优先是因为「权重 + 开销」对两种引擎都不准：
+    ///   · MLX（Splash）：KV 与激活都在 Metal 里，实占常达权重的两倍以上（按权重估会低一半）；
+    ///   · mmap（Strata）：大部分专家留在 SSD，实占可以只有权重的六成（按权重估会永远「放不下」）。
+    /// 实测值只在 ≥ 启发式估算的 40% 时采信 —— 更小的多半是加载中读到的半截。
+    static func estimate(weightsGB: Double, category: ModelCategory, observedGB: Double?,
+                         declaredGB: Double? = nil) -> (gb: Double, basis: String) {
         let overhead: Double
         switch category {
         case .chat:      overhead = max(2.0, weightsGB * 0.15)
@@ -452,8 +458,11 @@ enum MemoryEstimator {
         case .part, .service, .other: overhead = 0
         }
         let est = weightsGB + overhead
-        if let o = observedGB, o > est {
+        if let o = observedGB, o > 0.5, o >= est * 0.4 {
             return (o, String(format: "实测峰值 %.1f GB（本机跑过）", o))
+        }
+        if let d = declaredGB, d > 0 {
+            return (d, "配方声明")
         }
         if overhead > 0 {
             return (est, String(format: "权重 %.1f GB + 开销估算 %.1f GB", weightsGB, overhead))
@@ -494,7 +503,7 @@ struct MemoryBudget {
     /// 口径拆分（拿得到就用新口径，拿不到回退到 total − used）
     var wiredGB: Double = 0          // 内核锁定，真正不可回收
     var compressedGB: Double = 0     // 压缩器占用
-    var modelResidentGB: Double = 0  // 已驻留模型的 RSS
+    var modelResidentGB: Double = 0  // 已驻留模型的 footprint（不可回收）
 
     /// 可用 = 总 − 唯一的「已用」 − 预留
     ///
@@ -653,8 +662,9 @@ enum ModelCatalog {
                                                     role: .main, categoryHint: r.category,
                                                     data: classifyData, engineFamily: r.engine, port: r.port)
             let observedGB = observed.value(for: r.path ?? r.id)
-            let est = r.estMemGB.map { ($0, "配方声明") }
-                ?? MemoryEstimator.estimate(weightsGB: weightsGB, category: category, observedGB: observedGB)
+            // 实测 > 配方声明 > 启发式：配方里的 estMemGB 是人手写的估数，本机真跑过就以实测为准
+            let est = MemoryEstimator.estimate(weightsGB: weightsGB, category: category,
+                                               observedGB: observedGB, declaredGB: r.estMemGB)
             var e = CatalogEntry(id: "recipe:" + r.id, title: title,
                                  subtitle: "配方 · " + (r.path.map(abbreviate) ?? r.id),
                                  category: category, diskGB: weightsGB,
@@ -805,9 +815,10 @@ enum ModelCatalog {
                         ? "配方没有 stop 命令：只能结束进程（pid \(e.pid ?? 0)）"
                         : "配方没有 stop 命令"
                 }
-                // 配方声明优先于启发式：MoE + mmap 的模型权重不等于常驻（大模型的权重文件远大于实际常驻），
-                // 只有写配方的人知道这台机器上它到底占多少。
-                if let declared = r.estMemGB, declared > 0 {
+                // 优先级（2026-11-10 用户令）：**本机实测 > 配方声明 > 启发式**。
+                // 配方里的 estMemGB 是人手写的估数，只在没实测时才用 —— 本机实测与配方常差一倍
+                // （MLX 引擎偏小、mmap 引擎偏大，见 MemoryEstimator 的注释）。
+                if let declared = r.estMemGB, declared > 0, !e.estBasis.contains("实测") {
                     e.estMemGB = declared
                     e.estBasis = "配方声明"
                 }

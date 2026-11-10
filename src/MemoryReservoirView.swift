@@ -22,8 +22,12 @@ final class MemoryReservoirView: NSView {
 
     struct ModelSlot {
         let name: String
-        let residentGiB: Double      // 已驻留（池内实心块）
-        let weightGiB: Double        // 权重体积 ⇒ 未载入 = weight − resident（池外小箱）
+        /// 已驻留（池内实心块）＝ 进程树 **footprint**：不可回收的那部分
+        let residentGiB: Double
+        /// 文件缓存里的权重映射（RSS − footprint）＝ 可回收，画在模型之上、空闲之下
+        let mappedGiB: Double
+        /// 权重体积 ⇒ 未载入 = weight − resident − mapped（池外小箱）
+        let weightGiB: Double
         let color: NSColor           // 状态色（与管理器方块同一套）
     }
 
@@ -54,6 +58,7 @@ final class MemoryReservoirView: NSView {
     private let cKernel   = NSColor(calibratedRed: 0.78, green: 0.45, blue: 0.28, alpha: 1)  // 系统内核：砖红
     private let cApp      = NSColor(calibratedRed: 0.52, green: 0.58, blue: 0.64, alpha: 1)  // 应用与其他：蓝灰
     private let cFree     = NSColor(calibratedRed: 0.30, green: 0.80, blue: 0.42, alpha: 1)  // 空闲：绿（用户令）
+    private let cMapped   = NSColor(calibratedRed: 0.26, green: 0.52, blue: 0.86, alpha: 0.26) // 映射权重：可回收
     private let cOverflow = NSColor(calibratedRed: 0.92, green: 0.26, blue: 0.24, alpha: 1)  // 溢出：红＝警告
     private let cWall     = NSColor(calibratedWhite: 0.70, alpha: 1)
     private let inkDark   = NSColor(calibratedWhite: 0.10, alpha: 1)
@@ -78,6 +83,7 @@ final class MemoryReservoirView: NSView {
 
     private struct LayerSums {
         let modelSum: Double
+        let mappedSum: Double     // 文件缓存里的权重映射（可回收）
         let system: Double        // 系统（内核联动）
         let other: Double         // 应用与其他（不含模型）
         let compressed: Double
@@ -85,13 +91,15 @@ final class MemoryReservoirView: NSView {
         let free: Double
     }
 
-    /// 口径与顶部「内存池条」同一条（2026-11-01 用户裁定）：
-    /// 权重取 wired / (应用 − wired) / 压缩，但这三项**按权重分「已用 − Σ模型」的余量**，
-    /// 因此 系统 + 其他 + 压缩 ≡ 已用 − Σ模型，天然不会把模型的页重复算一次。
-    /// （直接拿 wired 当系统量会重复计数：Metal 页既在 wired 里、又在模型 RSS 里，
-    ///   实测在一台大内存机器上会算出 超过物理内存的合计（> 物理内存）⇒ 假溢出。）
+    /// 口径（2026-11-10 用户裁定重做）：
+    /// · 模型驻留 = 进程树 **footprint**（不可回收），不是 RSS —— RSS 对 MLX 引擎只有一半。
+    /// · mapped = RSS − footprint（文件缓存里的权重，可回收），单独一层画在模型之上：
+    ///   它确实占着物理内存，但系统需要时会丢掉，所以既不并进「已用」也不并进模型。
+    /// · 权重取 wired / (应用 − wired) / 压缩，但这三项**按权重分「已用 − Σ模型」的余量**，
+    ///   因此 系统 + 其他 + 压缩 ≡ 已用 − Σ模型，天然不会把模型的页重复算一次。
     private func layers() -> LayerSums {
         let modelSum = slots.reduce(0) { $0 + $1.residentGiB }
+        let mappedSum = slots.reduce(0) { $0 + $1.mappedGiB }
         let remainder = max(0, usedGiB - modelSum)
         let wSystem = max(0, wiredGiB)
         let wOther = max(0, usedGiB - compressedGiB - wiredGiB)
@@ -101,9 +109,9 @@ final class MemoryReservoirView: NSView {
         let other = wSum > 0.01 ? remainder * wOther / wSum : 0
         let compressed = wSum > 0.01 ? remainder * wComp / wSum : 0
         let sediment = reserveGiB + system + other + compressed
-        let free = max(0, totalGiB - sediment - modelSum)
-        return LayerSums(modelSum: modelSum, system: system, other: other,
-                         compressed: compressed, sediment: sediment, free: free)
+        let free = max(0, totalGiB - sediment - modelSum - mappedSum)
+        return LayerSums(modelSum: modelSum, mappedSum: mappedSum, system: system,
+                         other: other, compressed: compressed, sediment: sediment, free: free)
     }
 
     // ---------- 高度 / 阈值 ----------
@@ -135,7 +143,8 @@ final class MemoryReservoirView: NSView {
 
     /// 口沿之上给「溢出警告」留的高度：只有真的溢出时才留（水箱本身仍是固定大小）。
     private var spillHeight: CGFloat {
-        let over = max(0, layers().sediment + layers().modelSum - totalGiB)
+        let s = layers()
+        let over = max(0, s.sediment + s.modelSum + s.mappedSum - totalGiB)
         guard over > 0.05 else { return 0 }
         let px = (tankHeight - 3) / max(0.001, totalGiB)
         return min(56, max(20, CGFloat(over) * px + 8))
@@ -178,6 +187,7 @@ final class MemoryReservoirView: NSView {
                                   width: textW, size: 10, bold: false)
         }
         h += 15 * 4                                  // 应用 / 内核 / 压缩 / 预留
+        if slots.reduce(0, { $0 + $1.mappedGiB }) > 0.05 { h += 15 }   // 映射（可回收）
         if swapGiB > 0.05 { h += 2 + 15 }
         return h
     }
@@ -300,6 +310,10 @@ final class MemoryReservoirView: NSView {
             }
         }
         cursor = colCursor
+
+        // 映射（可回收）：文件缓存里的权重（llama.cpp/Strata 的 --mmap-experts 会有几十 GB），
+        // 坐在模型之上、空闲之下 —— 它确实占着内存，但系统需要时会丢掉。
+        addSlab(sums.mappedSum, "映射（可回收）", cMapped)
         L.overflowGB = max(0, cursor - totalGiB)
 
         // 空闲：模型之上、贴到口沿（＝容量线）的那一段，绿色
@@ -312,9 +326,9 @@ final class MemoryReservoirView: NSView {
                                   fill: cFree, valueGB: sums.free, kind: .free))
         }
 
-        // 池外小箱：未载入内存的权重
+        // 池外小箱：未载入内存的权重（扣掉已驻留与文件缓存里那份）
         let offs: [(String, Double, NSColor)] = slots.compactMap { s in
-            let v = max(0, s.weightGiB - s.residentGiB)
+            let v = max(0, s.weightGiB - s.residentGiB - s.mappedGiB)
             return v > 0.05 ? (s.name, v, s.color) : nil
         }
         L.offTotal = offs.reduce(0) { $0 + $1.1 }
@@ -554,8 +568,11 @@ final class MemoryReservoirView: NSView {
         line(String(format: "已用 %.1f · 空闲 %.1f", usedGiB, sums.free), NSColor(calibratedWhite: 0.35, alpha: 1))
         yTop += 5
 
-        // 自上而下＝池内自上而下：空闲 → 模型 → 沉底层
+        // 自上而下＝池内自上而下：空闲 → 映射 → 模型 → 沉底层
         line("空闲 \(fmt(sums.free))", cFree, swatch: true)
+        if sums.mappedSum > 0.05 {
+            line(String(format: "映射 %.1f GB（可回收）", sums.mappedSum), cMapped, swatch: true)
+        }
         // 未载入量只在池外小箱里说一次；名称过长自动折行（用户 2026-11-03：这是通用规则）
         for s in slots.prefix(4) {
             let text = String(format: "%.1f GB　%@", s.residentGiB, s.name)

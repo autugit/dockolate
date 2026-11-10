@@ -22,7 +22,8 @@ final class MemoryPoolBar: NSView {
 
     struct ModelSlot {
         let name: String
-        let residentGiB: Double       // 引擎自报驻留
+        let residentGiB: Double       // 进程树 footprint：不可回收
+        let mappedGiB: Double         // RSS − footprint：文件缓存里的权重（可回收）
         let weightGiB: Double         // 权重体积（磁盘）
         let isRunning: Bool
     }

@@ -156,11 +156,13 @@ final class RuntimeRowView: NSView {
 
     func update(name: String, engine: String, state: ModelState, memGB: Double,
                 metric: RuntimeMetric?, action: ModelActionRunner.State?,
-                canStop: Bool = true, busy: Bool = false, blockedReason: String? = nil) {
+                canStop: Bool = true, busy: Bool = false, blockedReason: String? = nil,
+                mappedGiB: Double = 0) {
         nameLabel.stringValue = name
         engineLabel.stringValue = engine.isEmpty ? "" : "· " + engine
         pill.update(state.text, color: state.color)
         memLabel.stringValue = memGB > 0.01 ? String(format: "%.2f GB", memGB) : "—"
+        memLabel.toolTip = "物理占用（不可回收）：匿名 dirty + wired + Metal/GPU，与活动监视器同口径"
 
         // 卸载按钮：内存里在跑就能点（与模型管理器的 canStop 同一判据），停止过程中显示进度并禁用
         let stopping = isStopping(action)
@@ -182,6 +184,11 @@ final class RuntimeRowView: NSView {
                 if m.requests > 0 { bits.append("\(m.requests) 次请求") }
                 if m.tokensIn > 0 || m.tokensOut > 0 {
                     bits.append("输入 \(compactCount(m.tokensIn)) / 输出 \(compactCount(m.tokensOut))")
+                }
+                // 文件缓存里的权重（llama.cpp/Strata 的 --mmap-experts 会把它顶到几十 GB）：
+                // 它占着内存但系统能回收，所以与上面的「驻留」分开说
+                if mappedGiB > 0.5 {
+                    bits.append(String(format: "映射 %.1f GB（可回收）", mappedGiB))
                 }
             }
         } else {
@@ -1402,13 +1409,14 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 runtimeCard.addRow(row)
             }
             let metric = metricsByKey["\(e.port ?? 0)|\(e.runtimeName.isEmpty ? e.title : e.runtimeName)"]
-            // 与内存池同口径：进程 RSS
-            let residentGB = e.memGB
+            // 与内存池同口径：进程树 footprint（不可回收）；mapped 另算，是文件缓存里的权重
+            let tree = e.pid.flatMap { MemoryAccounting.tree(rootPid: $0) }
+            let residentGB = tree?.footprintGiB ?? e.memGB
             let act = actions.state(for: e.id)
             row.update(name: e.title, engine: e.engineName,
                        state: e.state, memGB: residentGB, metric: metric, action: act,
                        canStop: e.canStop, busy: (act?.phase.isBusy ?? false),
-                       blockedReason: e.blockedReason)
+                       blockedReason: e.blockedReason, mappedGiB: tree?.mappedGiB ?? 0)
             row.isHidden = false
             ordered.append(row)
         }
@@ -1648,14 +1656,18 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                       writer, age, hubRegistry.count)
     }
 
-    /// 池条数据：模型驻留取引擎自报（ram_used），凸出量 = 权重体积 − 驻留
+    /// 池条数据：模型驻留取**进程树 footprint**（不可回收：匿名 dirty + wired + Metal），
+    /// 映射（RSS − footprint，文件缓存里的权重）单独给池子，不并进「已用」。
     private func updatePoolBar() {
         let running = entries.filter { [.running, .idle, .loading].contains($0.state) && $0.port != nil }
         var slots: [MemoryReservoirView.ModelSlot] = []
         for e in running {
-            // 驻留量 = 进程**树** RSS（启动器 + 引擎子进程）。footprint 不计 mmap 的权重页
-            // （大模型：footprint 只有进程树 RSS 的三分之一左右），会把最大的模型错记成「系统与其他」。
-            let resident = e.pid.flatMap { MemoryPoolBar.subtreeRSSGiB(rootPid: $0) } ?? e.memGB
+            // 2026-11-10 改口径：旧版用进程树 RSS，对 MLX 引擎会少算一半（footprint 约为 RSS 的两倍），
+            // 于是「系统内核」那一段被残差撑大。RSS 里多出来的是 mmap 的文件页（可回收），
+            // 单独作为 mapped 传下去，画在空闲区里。
+            let tree = e.pid.flatMap { MemoryAccounting.tree(rootPid: $0) }
+            let resident = tree?.footprintGiB ?? e.memGB
+            let mapped = tree?.mappedGiB ?? 0
             let color: NSColor
             switch e.state {
             case .running, .idle: color = DS.blue
@@ -1663,8 +1675,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             case .failed:         color = DS.red
             default:              color = DS.green
             }
-            slots.append(.init(name: e.title, residentGiB: resident,
-                               weightGiB: max(e.diskGB, resident), color: color))
+            slots.append(.init(name: e.title, residentGiB: resident, mappedGiB: mapped,
+                               weightGiB: max(e.diskGB, resident + mapped), color: color))
         }
         poolBar.update(totalGiB: budget.totalGB,
                        usedGiB: budget.usedGB,
@@ -1885,17 +1897,18 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             poolBar.update(totalGiB: 64, usedGiB: 70, reserveGiB: 6,
                            wiredGiB: 43, compressedGiB: 6, swapGiB: 2.4,
                            slots: [
-                            .init(name: "Some-Chat-Model-27B", residentGiB: 24, weightGiB: 28, color: DS.blue),
-                            .init(name: "Some-Image-Model", residentGiB: 16, weightGiB: 20, color: DS.amber),
-                            .init(name: "Some-Video-Model", residentGiB: 15, weightGiB: 38, color: DS.blue),
+                            .init(name: "Some-Chat-Model-27B", residentGiB: 24, mappedGiB: 0, weightGiB: 28, color: DS.blue),
+                            .init(name: "Some-Image-Model", residentGiB: 16, mappedGiB: 0, weightGiB: 20, color: DS.amber),
+                            // 演示 mmap 型引擎：8 GB 权重躺在文件缓存里（可回收），不并进驻留
+                            .init(name: "Some-Video-Model", residentGiB: 15, mappedGiB: 8, weightGiB: 38, color: DS.blue),
                            ])
         } else {
             poolBar.update(totalGiB: 64, usedGiB: 50, reserveGiB: 6,
                            wiredGiB: 43, compressedGiB: 6, swapGiB: 0.4,
                            slots: [
-                            .init(name: "Some-Chat-Model-27B", residentGiB: 18, weightGiB: 28, color: DS.blue),
-                            .init(name: "Some-Image-Model", residentGiB: 10, weightGiB: 20, color: DS.amber),
-                            .init(name: "Some-Video-Model", residentGiB: 8, weightGiB: 30, color: DS.blue),
+                            .init(name: "Some-Chat-Model-27B", residentGiB: 18, mappedGiB: 0, weightGiB: 28, color: DS.blue),
+                            .init(name: "Some-Image-Model", residentGiB: 10, mappedGiB: 0, weightGiB: 20, color: DS.amber),
+                            .init(name: "Some-Video-Model", residentGiB: 8, mappedGiB: 5, weightGiB: 30, color: DS.blue),
                            ])
         }
     }

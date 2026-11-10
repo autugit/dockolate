@@ -89,12 +89,17 @@ protocol LogSessionProfile: AnyObject {
     func reset()
 }
 
-// ---- Splash：`Done · input 4,184 · cached 0 · deduplicated 96 · output 900 · TTFT 3.5s · 74.0 tok/s · 2.1 tok/cycle`
+// ---- Splash：
+//   `Done · input 12,345 · cached 10,000 · output 678 · tools 33·170b60fc · TTFT 1.2s · 102.4 tok/s · 3.5 tok/cycle`
+//   `Done · input 7,605 · cached 7,027 · deduplicated 205 · output 114 · tools 33·… · TTFT 6.5s · …`
+//
+// ⚠️ 2026-11-10 修复：原来是「固定顺序」的正则，而 Splash 1.5 在 output 与 TTFT 之间插了
+// `tools <n>·<hash>`（本次请求带的工具数），正则从此一条都匹配不上——实测最近的 Done 行
+// 几乎全带 tools 段，界面上的请求数 / 输入输出就冻在旧值上。
+// ⇒ 改成**按字段名取**：日志再加字段也不会再把解析打断。缺字段只影响用到它的那一项。
 final class SplashLogProfile: LogSessionProfile {
     let displayName = "Splash 日志"
     private(set) var totals = LogTotals()
-    private let re = try! NSRegularExpression(
-        pattern: #"Done · input ([\d,]+) · cached ([\d,]+)(?: · deduplicated ([\d,]+))? · output ([\d,]+) · TTFT ([\d.]+)s · ([\d.]+) tok/s"#)
 
     func isSessionStart(_ line: String) -> Bool {
         line.contains("Loading ·") || line.contains("Ready ·")
@@ -103,18 +108,34 @@ final class SplashLogProfile: LogSessionProfile {
     func reset() { totals = LogTotals() }
 
     func consume(_ line: String) {
-        guard let m = re.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else { return }
-        func g(_ i: Int) -> String? {
-            guard let r = Range(m.range(at: i), in: line) else { return nil }
-            return String(line[r])
+        guard line.contains("Done ·") else { return }
+
+        // 段格式：`<名字> <值>`，值里可能再含 `·`（tools 33·170b60fc），所以只按 " · " 切
+        var f: [String: String] = [:]
+        var rate: Double?
+        for seg in line.components(separatedBy: " · ") {
+            let parts = seg.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0]), val = String(parts[1])
+            if val == "tok/s" { rate = Double(key); continue }   // 段形如 `102.4 tok/s`
+            f[key] = val
         }
-        guard let inputS = g(1), let cachedS = g(2), let outputS = g(4),
-              let ttftS = g(5), let rateS = g(6),
-              let input = Int(inputS.replacingOccurrences(of: ",", with: "")),
-              let cached = Int(cachedS.replacingOccurrences(of: ",", with: "")),
-              let output = Int(outputS.replacingOccurrences(of: ",", with: "")),
-              let ttft = Double(ttftS), let rate = Double(rateS), rate > 0.5 else { return }
-        let dedup = g(3).flatMap { Int($0.replacingOccurrences(of: ",", with: "")) } ?? 0
+
+        func num(_ key: String) -> Int? {
+            guard let s = f[key] else { return nil }
+            return Int(s.replacingOccurrences(of: ",", with: ""))
+        }
+        func sec(_ key: String) -> Double? {
+            guard var s = f[key] else { return nil }
+            if s.hasSuffix("s") { s.removeLast() }
+            return Double(s)
+        }
+
+        guard let input = num("input"), let output = num("output"),
+              let ttft = sec("TTFT"), let rate = rate, rate > 0.5 else { return }
+        let cached = num("cached") ?? 0
+        let dedup = num("deduplicated") ?? 0
+
         totals.requests += 1
         totals.tokensIn += input
         totals.tokensOut += output

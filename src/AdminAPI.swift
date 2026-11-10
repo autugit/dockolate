@@ -178,7 +178,13 @@ enum AdminAPI {
             o["running"] = !ReleaseGate.listenerPids(port).isEmpty
             if let pid = ReleaseGate.listenerPids(port).first {
                 o["pid"] = Int(pid)
-                if let rss = MemoryPoolBar.subtreeRSSGiB(rootPid: pid) { o["rssGB"] = (rss * 100).rounded() / 100 }
+                // 三个口径都给：resident＝不可回收（互斥判定看它）、mapped＝文件缓存里的权重（可回收）、
+                // rss＝两者之和。老字段 rssGB 保留，免得既有脚本断掉。
+                if let t = MemoryAccounting.tree(rootPid: pid) {
+                    o["rssGB"] = (t.rssGiB * 100).rounded() / 100
+                    o["residentGB"] = (t.footprintGiB * 100).rounded() / 100
+                    o["mappedGB"] = (t.mappedGiB * 100).rounded() / 100
+                }
             }
         } else {
             o["running"] = false
@@ -202,7 +208,11 @@ enum AdminAPI {
             let pids = ReleaseGate.listenerPids(port)
             guard let pid = pids.first else { continue }
             var row: [String: Any] = ["id": r.id, "title": r.title ?? r.id, "port": port, "pid": Int(pid)]
-            if let rss = MemoryPoolBar.subtreeRSSGiB(rootPid: pid) { row["rssGB"] = (rss * 100).rounded() / 100 }
+            if let t = MemoryAccounting.tree(rootPid: pid) {
+                row["rssGB"] = (t.rssGiB * 100).rounded() / 100
+                row["residentGB"] = (t.footprintGiB * 100).rounded() / 100
+                row["mappedGB"] = (t.mappedGiB * 100).rounded() / 100
+            }
             running.append(row)
         }
         return emit([

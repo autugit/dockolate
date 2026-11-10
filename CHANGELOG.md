@@ -4,6 +4,56 @@ All notable changes to Dockolate are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/).
 
+## [1.9.0] — 2026-11-10
+
+### Changed — 内存口径重做：驻留 = footprint，映射（可回收）单列
+
+- **旧口径写反了**。条文说「模型驻留用进程树 RSS，因为 footprint 只有 RSS 的三分之一」——
+  那是 llama.cpp / Strata 那种 **mmap** 引擎的形态（权重页算 RSS、不算 footprint）。
+  MLX 的 Splash 正好相反：权重与 KV 都在 Metal buffer 里，实测 **footprint 约为 RSS 的两倍**。
+  按 RSS 记，最大的模型被少算一半，残差全被塞进「系统内核」——那一格会膨胀到明显不合理的量级。
+- 新口径（`src/MemoryAccounting.swift`，三个数语义各不相同，界面上不许混用）：
+  · **驻留 = `ri_phys_footprint`**（不可回收：匿名 dirty + wired + Metal/GPU）→ 池内实心块、互斥判定；
+  · **映射 = `max(0, RSS − footprint)`**（文件缓存里的权重，**可回收**）→ 新增一层画在模型之上、空闲之下；
+  · **未载入 = 权重体积 − 驻留 − 映射** → 池外小箱。
+  度量依据是实测的：mmap 一个 2 GiB 文件并读完，**RSS +2.000 GiB、footprint +0.001 GiB**。
+- 修后实测：模型块回到真实占用（翻倍），「系统内核」与「应用与其他」相应回落，
+  各项之和仍严格等于物理内存。
+- `--demo-pool` 演示数据里加了一块 5 GB 的「映射（可回收）」，用来验收这一层的几何与图例。
+
+### Fixed — 估算与三色可行性：实测峰值优先于配方声明
+
+- 优先级改为 **本机实测峰值（observed.json）> 配方声明 `estMemGB` > 权重+开销启发式**。
+  旧逻辑是「配方声明压一切」，于是某 27B 卡片按配方显示的数只有实测的一半左右、某 MoE 反而接近权重本身的两倍—— 前者让人以为还能再塞一个，后者把本来装得下的模型判成「内存不足」。
+- MoE 那类「权重在 SSD 上、只驻留一部分」的模型现在按实测算：这类模型权重往往是常驻的两倍，
+  按权重+开销会算出永远放不下的数，实测才是它在这台机器上的真实开销。
+- 实测值只在 ≥ 启发式估算 40% 时采信，避免采到「加载中读到的半截」。
+- 管理 API 的 `status` / `model.list` 增加 `residentGB` / `mappedGB`（老字段 `rssGB` 保留）。
+
+### 自检
+
+- `--self-test-manager` 新增 11 条断言（MLX / mmap 两种形态的拆分、估算优先级），共 **91 条全绿**；
+  `tests/verify_all.sh` 12 项全通过。
+
+## [1.8.4] — 2026-11-10
+
+### Fixed — 「模型运行时」的请求数与输入 / 输出 token 冻住不涨
+
+- **根因：Splash 的日志行插入了一个新字段，而解析是按「固定顺序」写的正则。**
+  现在的行是
+  `Done · input 12,345 · cached 10,000 · output 678 · tools 33·170b60fc · TTFT 1.2s · 102.4 tok/s · 3.5 tok/cycle`，
+  而正则要求 `… output N · TTFT …` 紧挨着。多出来的 `tools <n>·<hash>`（本次请求带的工具数）
+  让这条正则**一条也匹配不上**：实测最近的 `Done` 行几乎全带 tools 段。
+  于是界面上只剩「运行时长」还在走，请求数 / 输入 / 输出 / prefill / decode 全冻在旧值上，
+  偶尔混进一两条没带工具的请求，就出现「请求数只有 2、输入上万、输出几万」这种自相矛盾的读数。
+- **改法：把整行按 ` · ` 切成「字段名 + 值」再按名取，不再依赖顺序。** 日志以后再插字段
+  （`tools`、`deduplicated` 都已经插过一次）只会是多一个没人读的键，不会再把整条解析打断；
+  缺某个字段也只影响用到它的那一项。prefill / decode / TTFT 的口径不变。
+- **自检加了回归哨兵**：`--self-test-manager` 的 Splash 解析用例中补两条带 `tools` 的样例行（
+  其中一条同时带 `deduplicated`），断言值全部由用例表推导。80 条断言全绿。
+- 修后实测（同一份日志、同一段会话）：上千次请求、上亿级输入 token 全部计入，
+  与独立脚本按同一规则重算的结果逐项一致。
+
 ## [1.8.3] — 2026-11-06
 
 ### Fixed — Dock 里出现多个同款图标
