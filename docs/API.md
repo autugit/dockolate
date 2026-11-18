@@ -103,7 +103,34 @@ JSON 同路径透传给视频引擎（`api.kind: passthrough`），`model` 会�
 ### `GET /v1/hub/status`
 
 供应商自述：`provider`（pid/端口/默认模型/swap 开关）、`models[]`（车道、在跑、在途、
-最近一次 ensure）、`running[]`、`strays[]`（端口在听但不是登记引擎的进程）。
+最近一次 ensure、以及在跑模型的 `resident_gb` / `mapped_gb`）、`memory`（内存水位，见下）、
+`running[]`、`strays[]`（端口在听但不是登记引擎的进程）。
+
+`memory` 块（**应用拿这一个端点就不必再调 CLI**）：
+
+```jsonc
+"memory": {
+  "total_gb": 0,               // 物理内存
+  "used_gb": 0,                // 活动监视器式：应用 + 联动 + 压缩（超物理内存时去重）
+  "free_gb": 0,                // total - used（未扣预留）
+  "reserve_gb": 0,             // 给系统留的额度（registry.reserveGB）
+  "available_gb": 0,           // ★ 闸门口径：total - max(wired, 模型驻留) - 压缩 - 预留
+                               //   文件缓存算可回收，所以它比「活动监视器」大；hub 拉起/切换用的就是它
+  "available_activity_gb": 0,   // 活动监视器口径：total - used - 预留（画水位条用这个）
+  "reclaimable_gb": 0,         // 文件缓存（inactive/speculative），可被回收
+  "pct": 0,                    // used / total * 100
+  "deduped": false,            // 是否启用了去重口径（Metal 页同时算匿名页与 wired）
+  "app_gb": 0, "wired_gb": 0, "compressed_gb": 0, "cached_gb": 0,
+  "engines_resident_gb": 0,    // 已登记模型进程树 footprint 之和（不可回收）
+  "engines_mapped_gb": 0,      // 这些进程树 RSS 超出 footprint 的部分（可回收）
+  "engine_count": 0,
+  "models": {"<模型 id>": {"resident_gb": 0, "mapped_gb": 0}},
+  "formula": {"used_gb": "…", "available_gb": "…", "available_activity_gb": "…"}
+}
+```
+
+⛔ 两个「可用」不要混用：要判断「还能不能再起一个模型」用 `available_gb`（与 hub 自己的闸门同一个数）；
+要画百分比水位条用 `pct` / `available_activity_gb`。
 
 ## CLI
 

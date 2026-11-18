@@ -449,6 +449,72 @@ enum HubProc {
     }
 }
 
+// MARK: - 内存水位（HTTP 面）
+
+/// `/v1/hub/status` 的内存块。口径与 GUI 蓄水池、`--api status` 完全同一套：
+/// 采样走 `MemorySampler`（活动监视器式，必要时去重），可用额度走 `ReleaseGate`，
+/// 模型占用走 `MemoryAccounting`（footprint＝不可回收，mapped＝文件缓存里的权重）。
+/// ⚠ 不要在这里另写一套减法：三处口径一分叉，「可用」永远对不上。
+enum HubMemorySnapshot {
+    static func make(reserveGB: Double, running: [ProviderRunningModel],
+                     catalog: ProviderCatalog) -> [String: Any] {
+        let sampler = MemorySampler()
+        let r = sampler.next()
+        let mm = sampler.last
+        let total = r.totalGB
+        let used = r.usedGB
+        let free = max(0, total - used)
+        let available = ReleaseGate.availableGB(reserveGB: reserveGB)
+
+        // 已登记模型的进程树占用（footprint 与 mapped 分开，两个数含义不同）
+        var resident: Double = 0
+        var mapped: Double = 0
+        var perModel: [String: [String: Double]] = [:]
+        for m in running {
+            guard let pid = m.pid, let t = MemoryAccounting.tree(rootPid: pid) else { continue }
+            resident += t.footprintGiB
+            mapped += t.mappedGiB
+            perModel[m.id] = ["resident_gb": round2(t.footprintGiB), "mapped_gb": round2(t.mappedGiB)]
+        }
+
+        // 两个「可用」都有用，别混：
+        //  · available_gb          —— 闸门口径（total − max(wired, 模型驻留) − 压缩 − 预留）。文件缓存算可回收，
+        //                             所以比「活动监视器式」大；hub 的拉起/切换就用这个数。
+        //  · available_activity_gb —— 活动监视器口径（total − 已用 − 预留），给人看水位、给 UI 画条。
+        let availableActivity = max(0, total - used - reserveGB)
+        var out: [String: Any] = [
+            "total_gb": round2(total),
+            "used_gb": round2(used),
+            "free_gb": round2(free),
+            "reserve_gb": round2(reserveGB),
+            "available_gb": round2(available),
+            "available_activity_gb": round2(availableActivity),
+            "reclaimable_gb": round2(mm.cachedGB),
+            "pct": total > 0 ? round2(used / total * 100) : 0,
+            "deduped": mm.deduped,
+            "app_gb": round2(mm.appGB),
+            "wired_gb": round2(mm.wiredGB),
+            "compressed_gb": round2(mm.compressedGB),
+            "cached_gb": round2(mm.cachedGB),
+            "engines_resident_gb": round2(resident),
+            "engines_mapped_gb": round2(mapped),
+            "engine_count": running.count,
+            "models": perModel,
+        ]
+        out["formula"] = [
+            "used_gb": "应用 + 联动 + 压缩（活动监视器式；超过物理内存时去重，见 deduped）",
+            "available_gb": "闸门口径：total - max(wired, 模型驻留) - compressed - reserve；文件缓存算可回收",
+            "available_activity_gb": "活动监视器口径：total - used - reserve",
+            "engines_resident_gb": "已登记模型进程树 footprint 之和（不可回收）",
+            "engines_mapped_gb": "这些进程树里 RSS 超出 footprint 的部分（文件缓存，可回收）",
+        ]
+        _ = catalog   // 口径与目录无关；参数留在这里，将来按模型预算时才用
+        return out
+    }
+
+    private static func round2(_ v: Double) -> Double { (v * 100).rounded() / 100 }
+}
+
 // MARK: - 运行时：在途计数 + 就绪/切换
 
 final class HubProviderRuntime {
@@ -490,11 +556,14 @@ final class HubProviderRuntime {
         return ids.reduce(0) { $0 + (inFlight[$1] ?? 0) }
     }
 
-    func snapshot(_ catalog: ProviderCatalog, running: [ProviderRunningModel], strays: [String]) -> [String: Any] {
+    func snapshot(_ catalog: ProviderCatalog, running: [ProviderRunningModel], strays: [String],
+                  reserveGB: Double = 6) -> [String: Any] {
         lock.lock()
         let inflight = inFlight
         let last = lastOutcome
         lock.unlock()
+        let mem = HubMemorySnapshot.make(reserveGB: reserveGB, running: running, catalog: catalog)
+        let perModelMem = (mem["models"] as? [String: [String: Double]]) ?? [:]
         var models: [[String: Any]] = []
         for m in catalog.models {
             var row: [String: Any] = [
@@ -508,6 +577,11 @@ final class HubProviderRuntime {
             ]
             if let p = m.port { row["port"] = p }
             if let r = m.recipe { row["recipe"] = r }
+            // 在跑的模型：占用直接给到这一行（resident＝不可回收，mapped＝可回收权重）
+            if let mm = perModelMem[m.id] {
+                row["resident_gb"] = mm["resident_gb"] ?? 0
+                row["mapped_gb"] = mm["mapped_gb"] ?? 0
+            }
             if let o = last[m.id] {
                 row["last_ensure"] = [
                     "ok": o.ok, "kind": o.kind.rawValue, "message": o.message,
@@ -530,6 +604,7 @@ final class HubProviderRuntime {
                 "registry": catalog.source,
             ],
             "models": models,
+            "memory": mem,
             "running": running.map { ["id": $0.id, "port": $0.port ?? 0, "pid": Int($0.pid ?? 0)] },
             "strays": strays,
         ]
@@ -739,7 +814,8 @@ enum HubProviderRouter {
             let catalog = ProviderCatalog.load()
             let cfg = LauncherConfig.load()
             let (running, strays) = runtime.occupancy(catalog, cfg: cfg)
-            res.json(200, runtime.snapshot(catalog, running: running, strays: strays))
+            res.json(200, runtime.snapshot(catalog, running: running, strays: strays,
+                                           reserveGB: cfg.reserveGB))
 
         case ("POST", "/v1/chat/completions"), ("POST", "/v1/completions"):
             chat(req, res, runtime: runtime)
@@ -1119,7 +1195,8 @@ enum HubProviderCLI {
         SupportDir.ensure()
         let cfg = LauncherConfig.load()
         let (running, strays) = runtime.occupancy(catalog, cfg: cfg)
-        var snap = runtime.snapshot(catalog, running: running, strays: strays)
+        var snap = runtime.snapshot(catalog, running: running, strays: strays,
+                                    reserveGB: cfg.reserveGB)
         snap["generated_at"] = ISO8601DateFormatter().string(from: Date())
         snap["interval_sec"] = 15
         let data = (try? JSONSerialization.data(withJSONObject: snap,

@@ -129,6 +129,13 @@ enum HubCLI {
         let p = (obj["provider"] as? [String: Any]) ?? [:]
         print("hub pid \(p["pid"] ?? "-") · \(p["host"] ?? "-"):\(p["port"] ?? "-") · 运行 \(p["uptime_sec"] ?? 0)s")
         print("默认模型 \(p["default_model"] ?? "-") · swap_on_select=\(p["swap_on_select"] ?? "-") · drain=\(p["swap_drain_seconds"] ?? "-")s")
+        if let mem = obj["memory"] as? [String: Any] {
+            print(String(format: "内存 已用 %@ / %@ GB · 可用 %@ GB（预留 %@）· 引擎驻留 %@ GB · 映射 %@ GB%@",
+                         "\(mem["used_gb"] ?? "-")", "\(mem["total_gb"] ?? "-")",
+                         "\(mem["available_gb"] ?? "-")", "\(mem["reserve_gb"] ?? "-")",
+                         "\(mem["engines_resident_gb"] ?? "-")", "\(mem["engines_mapped_gb"] ?? "-")",
+                         (mem["deduped"] as? Bool) == true ? " · 已去重口径" : ""))
+        }
         for row in (obj["models"] as? [[String: Any]]) ?? [] {
             let id = (row["id"] as? String) ?? "?"
             let lane = (row["lane"] as? String) ?? "?"

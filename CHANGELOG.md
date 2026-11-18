@@ -4,6 +4,19 @@ All notable changes to Dockolate are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/).
 
+## [1.9.3] — 2026-11-18
+
+### Added — `/v1/hub/status` 带上内存水位（应用方要求）
+
+- 之前 hub 的 HTTP 面只有模型状态，应用要读内存得回落 CLI（`Dockolate --api '{"op":"status"}'`）。
+  现在 `/v1/hub/status` 多一个 `memory` 块，口径与 GUI 蓄水池 / `--api status` **完全同一套**：
+  · 采样 `MemorySampler`（活动监视器式：应用 + 联动 + 压缩；超物理内存时自动去重，`deduped` 标出来）；
+  · 可用额度 `ReleaseGate.availableGB`（已扣预留），字段 `available_gb`；
+  · 模型占用 `MemoryAccounting`：`engines_resident_gb`（footprint，不可回收）/ `engines_mapped_gb`
+    （文件缓存里的权重，可回收），并逐模型写进 `models[].resident_gb` / `mapped_gb`。
+  · 公式随载荷一起给：`available_gb = total_gb - used_gb - reserve_gb`。
+- `--cli status` 同步打印一行内存（已用/总量 · 可用 · 预留 · 引擎驻留 · 映射）。
+
 ## [1.9.2] — 2026-11-18
 
 ### Added — DockolateHub 就是那个「本地模型供应商」（`--serve`）
