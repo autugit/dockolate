@@ -943,6 +943,21 @@ if let a = CommandLine.arguments.first(where: { $0.hasPrefix("--policy-selftest=
     print(ok ? "策略写回自检通过" : "策略写回自检失败")
     exit(ok ? 0 : 1)
 }
+// ---- 供应商服务（`--serve`）：DockolateHub 自己就是那一个本地模型供应商 ----
+// 设计：docs/中枢供应商_设计v1.md。main 车道（互斥模型）选谁切谁；aux 车道（不互斥小模型）
+// 请求到了就地拉起。它不托管引擎进程，可以随时重启而不伤在跑的模型。
+if CommandLine.arguments.contains("--cli") {
+    exit(HubCLI.run(arguments: CommandLine.arguments))
+}
+if CommandLine.arguments.contains("--serve") {
+    exit(HubProviderCLI.run(arguments: CommandLine.arguments))
+}
+if CommandLine.arguments.contains("--provider-models") {
+    exit(HubProviderCLI.printModels())
+}
+if CommandLine.arguments.contains("--provider-status") {
+    exit(HubProviderCLI.printStatus())
+}
 if CommandLine.arguments.contains("--hub-status") {
     HubDaemon.printStatus()
     exit(0)

@@ -4,6 +4,38 @@ All notable changes to Dockolate are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/).
 
+## [1.9.2] — 2026-11-18
+
+### Added — DockolateHub 就是那个「本地模型供应商」（`--serve`）
+
+- 新增 `--serve` 模式：hub 自己监听回环端口，对外给一套**标准面**，模型目录 / 别名 / 上下文 /
+  思考档 / 模态 / 互斥关系**全部从 registry.json 派生**（不再有第二份别名表）。设计真源：
+  `docs/中枢供应商_设计v1.md`。
+  - `GET  /v1/models` · `POST /v1/chat/completions` · `POST /v1/completions`
+  - `POST /v1/audio/transcriptions` · `POST /v1/images/generations` · `POST /v1/video/generations`
+  - `GET  /v1/hub/status` · `GET /healthz`
+- **两条车道**（判据在代码里，不在文档里）：
+  · **main（互斥）**：`mutex_with` 非空或 `group == "main"` ⇒ 进客户端选单；请求到达时若目标未就绪，
+    hub 自己完成切换（停占用者 → 等端口释放 → 等内存真回来 → 起目标）。
+  · **aux（不互斥）**：其余模型 ⇒ **不进选单**、可发现但 `selectable: false`；谁按 id 发请求就
+    就地拉起，只做预算判断、**不驱逐任何在跑的模型**。这就是「隐式后台调用」。
+- **选模型即切换**：客户端模型列表里选中另一个 main 模型，第一条真实请求即触发切换——
+  不再需要用户另点一次 Dockolate 弹窗。三条可解释性：写日志/事件（停谁、回收多少 GB、起了谁、用时）、
+  切换前等占用者在途请求排空（`swap_drain_seconds`，默认 25s，排不空回 409 `model_busy`）、
+  不碰未登记引擎（仍是拒绝，不 fail-open）。`swap_on_select: false` 可退回旧行为。
+- **适配层 `api.kind`**：引擎方言在 registry 里声明，标准面固定。
+  · `chat`（Splash/Strata/mlx_vlm，原生 OpenAI）· `whisper`（文件 → 引擎 `/transcribe` JSON，
+    hub 翻译成 OpenAI 音频响应）· `passthrough`（H3 的 `/v1/video/generations`）·
+    `script`（env 驱动命令 → 产出文件，ComfyUI 文生图）。
+- 新增 `--cli` 一次性客户端（给 agent / 脚本 / 人）：`models` · `status` · `chat`（含 `--stream`）·
+  `asr` · `image` · `video` · `ensure` · `release`。
+- 新增 `--provider-models` / `--provider-status` 两个只读探针；`provider.json` 每 15s 落一份供应商自述。
+
+### 自检
+
+- `--self-test-manager` 新增 17 条断言（车道推导 / 选单过滤 / 别名与后缀档 / 思考档映射 /
+  互斥双向判定 / multipart 取字段），共 **108 条全绿**。
+
 ## [1.9.1] — 2026-11-10
 
 ### Changed — 界面文案：「托盘」改回「引擎」

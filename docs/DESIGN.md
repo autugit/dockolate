@@ -317,6 +317,19 @@ bash tests/verify_all.sh                   # 引擎探测 + 身份 + 签名表 +
 数字与说明是否同行对齐、卡片间距是否一致。**数值读数不可信**（视觉模型会把 84 读成 137），
 要核对数字就读 `--dump --verbose` 的直接输出。
 
+## 3.5 Hub 作为集成供应商（2026-11-18 用户令）
+
+hub 不只是观测面，它**就是**客户端眼里那一个本地模型供应商：
+
+- 对外只一个 provider：目录 / 别名 / 上下文 / 思考档 / 模态 / 互斥关系全从 registry 派生，没有第二份别名表。
+- **两条车道**：`main`（互斥，进客户端选单，选中即切换）／`aux`（不互斥，不进选单，按 id 请求就地拉起）。
+- 标准面：`/v1/models` · `/v1/chat/completions` · `/v1/audio/transcriptions` ·
+  `/v1/images/generations` · `/v1/video/generations` · `/v1/hub/status` · `/healthz`。
+  引擎方言在 registry 的 `api.kind` 里声明（`chat` / `whisper` / `passthrough` / `script`）——
+  **加一个新服务是改 registry，不是改代码**。
+- 命令行：`--cli models|status|chat|asr|image|video|ensure|release`，给 shell 里的 agent 一个手柄。
+- 行为真源 `docs/中枢供应商_设计v1.md`，接口清单 `docs/API.md`。
+
 ## 相关方案（跨仓）
 
 - 本地模型中枢方案 v1（控制面/注册表/租约，本仓作为观测权威与控制台）：

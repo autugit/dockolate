@@ -324,6 +324,72 @@ final class SelfTest {
             mediaSummaryLine(demoMedia).joined(separator: " | "),
             "已出 2 张 | 平均 44.8 秒/张 | 当前第 3 张 12 秒")
 
+        print("== 供应商层（Hub 当集成供应商）==")
+        // 合成 registry：不依赖本机真跑着哪个引擎
+        let bigThinking: [String: Any] = ["default": "medium",
+                                          "map": ["off": NSNull(), "low": "low",
+                                                  "medium": "medium", "high": "xhigh"] as [String: Any]]
+        let root: [String: Any] = [
+            "provider": ["port": 18010, "default_model": "big-a",
+                         "swap_on_select": true, "swap_drain_seconds": 3] as [String: Any],
+            "models": [
+                ["id": "big-a", "aliases": ["a"], "port": 18000, "group": "main",
+                 "mutex_with": ["big-b"], "context_window": 262144, "max_tokens": 91750,
+                 "input": ["text", "image"], "thinking": bigThinking] as [String: Any],
+                ["id": "big-b", "aliases": ["b"], "port": 18080, "group": "main",
+                 "mutex_with": ["big-a"]] as [String: Any],
+                ["id": "small-vlm", "aliases": ["judge"], "port": 18022,
+                 "group": "judge", "exposed": false] as [String: Any],
+                ["id": "asr.x", "aliases": ["asr"], "port": 18791,
+                 "group": "audio", "input": ["audio"]] as [String: Any],
+            ] as [[String: Any]],
+        ]
+        let cat = ProviderCatalog.parse(root: root)
+        check("车道：互斥模型 → main", cat.model(id: "big-a")?.lane == .main)
+        check("车道：无互斥且非 main 组 → aux", cat.model(id: "small-vlm")?.lane == .aux)
+        eqS("选单只含 main 车道（aux 不进选单）",
+            cat.selectable.map { $0.id }.sorted().joined(separator: ","), "big-a,big-b")
+        eqS("默认模型取自 provider.default_model", cat.defaultModel?.id ?? "-", "big-a")
+        eqS("别名解析（大小写无关）", cat.resolve("A")?.model.id ?? "-", "big-a")
+        eqS("名字后缀思考档", cat.resolve("big-a-high")?.thinkFromName ?? "-", "high")
+        check("未知名字不硬塞给某个模型", cat.resolve("Qwen-Online-9000") == nil)
+
+        let thinkOff = ProviderCatalog.thinkPlan(model: cat.model(id: "big-a")!,
+                                                 nameLevel: nil, payload: ["reasoning_effort": "off"])
+        check("off 档 → 关思考且不带档位", thinkOff != nil && thinkOff!.enable == false && thinkOff!.effort == nil)
+        let thinkHigh = ProviderCatalog.thinkPlan(model: cat.model(id: "big-a")!,
+                                                  nameLevel: nil,
+                                                  payload: ["reasoning": ["effort": "high"]])
+        eqS("high 档 → 模板 xhigh", thinkHigh?.effort ?? "-", "xhigh")
+        let thinkPinned = ProviderCatalog.thinkPlan(model: cat.model(id: "big-a")!, nameLevel: "low",
+                                                    payload: ["chat_template_kwargs": ["enable_thinking": true]])
+        check("客户端自带 enable_thinking 时不覆盖（DSH 档位优先）", thinkPinned == nil)
+
+        let modelsPayload = cat.modelsPayload { $0.id == "big-a" }
+        let rows = (modelsPayload["data"] as? [[String: Any]]) ?? []
+        eqS("对外目录不含 exposed=false 的隐藏模型", rows.count == 3 ? "3" : "\(rows.count)", "3")
+        let rowA = rows.first { ($0["id"] as? String) == "big-a" }
+        let xA = rowA?["x_dockolate"] as? [String: Any]
+        check("main 模型标 selectable + 运行态", (xA?["selectable"] as? Bool) == true
+              && (xA?["running"] as? Bool) == true && (xA?["lane"] as? String) == "main")
+        let rowAsr = rows.first { ($0["id"] as? String) == "asr.x" }
+        let xAsr = rowAsr?["x_dockolate"] as? [String: Any]
+        check("aux 模型可发现但不可选（隐式后台调用）",
+              (xAsr?["selectable"] as? Bool) == false && (xAsr?["lane"] as? String) == "aux")
+
+        let runningA = [ProviderRunningModel(id: "big-a", port: 18000)]
+        let swapPlan = cat.swapPlan(target: cat.model(id: "big-b")!, running: runningA)
+        eqS("互换：在跑的互斥模型成为 blocker",
+            swapPlan.blockers.map { $0.id }.joined(separator: ","), "big-a")
+        let selfPlan = cat.swapPlan(target: cat.model(id: "big-a")!, running: runningA)
+        check("目标已在跑 → targetRunning 且无 blocker", selfPlan.targetRunning && selfPlan.blockers.isEmpty)
+        let auxPlan = cat.swapPlan(target: cat.model(id: "small-vlm")!, running: runningA)
+        check("aux 目标不会被 main 模型挡住（不清内存）", auxPlan.blockers.isEmpty && !auxPlan.targetRunning)
+
+        let multipart = "----x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nasr\r\n----x\r\n"
+        eqS("multipart 里取 model 字段",
+            HubProviderRouter.formField(Data(multipart.utf8), name: "model") ?? "-", "asr")
+
         print("== 名称归一 ==")
         check("版本点不被当扩展名吃掉", normName("My-Chat-Model-27B-4bit-MTP") == "mychatmodel27b4bitmtp",
               normName("My-Chat-Model-27B-4bit-MTP"))

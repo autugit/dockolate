@@ -35,7 +35,8 @@ enum HubEnsure {
     }
 
     /// 采样一次，返回「当前在跑」的清单条目
-    private static func runningEntries(cfg: LauncherConfig) -> ([CatalogEntry], ModelSnapshot) {
+    // 2026-11-18：供应商层（HubProvider）复用同一套清点与引擎指纹判定，去掉 private。
+    static func runningEntries(cfg: LauncherConfig) -> ([CatalogEntry], ModelSnapshot) {
         let watcher = EngineWatcher()
         _ = watcher.refresh()
         Thread.sleep(forTimeInterval: 1.2)          // 采样差
@@ -230,7 +231,7 @@ enum HubEnsure {
         return out
     }
 
-    private static func commandLine(_ pid: pid_t) -> String {
+    static func commandLine(_ pid: pid_t) -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/ps")
         p.arguments = ["-o", "command=", "-p", "\(pid)"]
@@ -244,7 +245,7 @@ enum HubEnsure {
     }
 
     /// 引擎显示名 → argv 关键字。不认识的名字返回 true（宁可不误报）。
-    private static func engineMatches(_ engine: String?, cmd: String) -> Bool {
+    static func engineMatches(_ engine: String?, cmd: String) -> Bool {
         guard let e = engine?.lowercased(), !e.isEmpty else { return true }
         let hay = cmd.lowercased()
         let keys: [String]

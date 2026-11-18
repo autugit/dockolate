@@ -68,8 +68,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key>       <string>$APP_NAME</string>
     <key>CFBundleExecutable</key>        <string>$APP_NAME</string>
     <key>CFBundleIdentifier</key>        <string>$BUNDLE_ID</string>
-    <key>CFBundleVersion</key>           <string>1.9.1</string>
-    <key>CFBundleShortVersionString</key><string>1.9.1</string>
+    <key>CFBundleVersion</key>           <string>1.9.2</string>
+    <key>CFBundleShortVersionString</key><string>1.9.2</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
     <key>CFBundleIconFile</key>          <string>Dockolate</string>
     <key>LSMinimumSystemVersion</key>    <string>13.0</string>
@@ -101,8 +101,8 @@ cat > "$HUB_APP/Contents/Info.plist" <<HUBPLIST
     <key>CFBundleDisplayName</key>       <string>Dockolate Hub</string>
     <key>CFBundleExecutable</key>        <string>$APP_NAME</string>
     <key>CFBundleIdentifier</key>        <string>$BUNDLE_ID.hub</string>
-    <key>CFBundleVersion</key>           <string>1.9.1</string>
-    <key>CFBundleShortVersionString</key><string>1.9.1</string>
+    <key>CFBundleVersion</key>           <string>1.9.2</string>
+    <key>CFBundleShortVersionString</key><string>1.9.2</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
     <key>CFBundleIconFile</key>          <string>DockolateHub</string>
     <key>LSMinimumSystemVersion</key>    <string>13.0</string>
@@ -168,8 +168,11 @@ if [[ "${1:-}" == "--install" ]]; then
   if [[ -d "$HOME/Applications/DockolateHub.app" ]]; then
     mv "$HOME/Applications/DockolateHub.app" "$HOME/Applications/_prev/DockolateHub-$STAMP.app"
   fi
-  ls -1dt "$HOME/Applications/_prev/$APP_NAME-"*.app 2>/dev/null | tail -n +4 | while read -r d; do rm -rf "$d"; done
-  ls -1dt "$HOME/Applications/_prev/DockolateHub-"*.app 2>/dev/null | tail -n +4 | while read -r d; do rm -rf "$d"; done
+  # 清理旧回滚点：**尽力而为**。这里若有 root 拥有的旧副本（历史上从 /Applications 拷回过），
+  # rm 会失败——而 build.sh 是 `set -euo pipefail`，一次清理失败就把「复制新版」整段跳过，
+  # 结果是 ~/Applications 里一个 App 都没有（2026-11-18 实测踩到）。清理失败不该阻断安装。
+  ls -1dt "$HOME/Applications/_prev/$APP_NAME-"*.app 2>/dev/null | tail -n +4 | while read -r d; do rm -rf "$d" 2>/dev/null || true; done
+  ls -1dt "$HOME/Applications/_prev/DockolateHub-"*.app 2>/dev/null | tail -n +4 | while read -r d; do rm -rf "$d" 2>/dev/null || true; done
   cp -R "$APP" "$HOME/Applications/"
   # 中枢后台也装到 ~/Applications（独立 bundle，不再与 GUI 抢身份）
   cp -R "$HUB_APP" "$HOME/Applications/"
