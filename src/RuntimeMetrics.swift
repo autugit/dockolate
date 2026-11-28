@@ -46,6 +46,12 @@ struct RuntimeMetric {
     var uptime: TimeInterval? = nil
     var prefillTokS: Double? = nil
     var decodeTokS: Double? = nil
+    /// 窗口口径（DESIGN.md §3.35，2026-11-28 用户裁定）：近 5 分钟；窗口内没有请求就回落到最近 3 次。
+    /// 累计值（上面的 prefillTokS / decodeTokS）改成只作 tooltip / 详情的对照，不再当主值。
+    var windowPrefillTokS: Double? = nil
+    var windowDecodeTokS: Double? = nil
+    var windowLabel: String = ""          // "近 5 分钟" / "最近 3 次"；空串 = 窗口与回落都没有可用记录
+    var windowRequests: Int = 0
     var requests: Int = 0
     var tokensIn: Int = 0
     var tokensOut: Int = 0
@@ -56,7 +62,7 @@ struct RuntimeMetric {
     /// 生图 / 视频专用：轮次 / 每轮耗时 / 当前这轮已用时间。
     /// 有它就**不再显示** prefill / decode —— 媒体模型没有这两个阶段。
     var media: MediaMetric? = nil
-    var hasThroughput: Bool { prefillTokS != nil || decodeTokS != nil }
+    var hasThroughput: Bool { windowPrefillTokS != nil || windowDecodeTokS != nil || prefillTokS != nil || decodeTokS != nil }
 }
 
 // ============================================================
@@ -364,6 +370,15 @@ enum Prometheus {
 // 所以 prefill = Σprompt_read ÷ Σprompt_ms —— 这才是「refill 速度」的真值；
 // 引擎日志里的 `reading the prompt: 47,721 of 47,726 tokens, 1 s` 是缓存命中，不能拿来平均。
 
+/// 速度读数窗口（DESIGN.md §3.35，2026-11-28 用户裁定）。
+enum WindowMetrics {
+    /// 主窗口：近 5 分钟。
+    static let windowSeconds: TimeInterval = 300
+    /// 窗口内没有请求时，回落到最近几次。
+    static let fallbackCount = 3
+    static let windowLabel = "近 5 分钟"
+}
+
 enum JSONMetrics {
     static func fetch(port: Int) -> RuntimeMetric? {
         guard let body = LocalHTTP.body(port: port, path: "/metrics", timeoutMs: 800,
@@ -388,29 +403,60 @@ enum JSONMetrics {
         }
 
         if let reqs = obj["requests"] as? [[String: Any]], !reqs.isEmpty {
-            var readTokens = 0.0, promptMs = 0.0, outTokens = 0.0, decodeMs = 0.0
-            var counted = 0
-            for r in reqs {
+            // 逐次记录先解析一遍：累计口径与窗口口径（DESIGN.md §3.35）共用同一份数据。
+            let parsed: [(time: Double, read: Double, pm: Double, out: Double, dm: Double)] = reqs.map { r in
                 let read = (r["prompt_read"] as? NSNumber)?.doubleValue
                     ?? (r["prompt_tokens"] as? NSNumber)?.doubleValue ?? 0
                 let pm = (r["prompt_ms"] as? NSNumber)?.doubleValue ?? 0
                 let ot = (r["output_tokens"] as? NSNumber)?.doubleValue ?? 0
                 let dm = (r["decode_ms"] as? NSNumber)?.doubleValue ?? 0
-                if read > 0, pm > 0 { readTokens += read; promptMs += pm }
-                if ot > 0, dm > 0 { outTokens += ot; decodeMs += dm; counted += 1 }
+                let tm = (r["time"] as? NSNumber)?.doubleValue ?? 0
+                return (tm, read, pm, ot, dm)
+            }
+
+            // —— 累计（自本次加载起；只作对照，不再当主值）——
+            var readTokens = 0.0, promptMs = 0.0, outTokens = 0.0, decodeMs = 0.0
+            var counted = 0
+            for r in parsed {
+                if r.read > 0, r.pm > 0 { readTokens += r.read; promptMs += r.pm }
+                if r.out > 0, r.dm > 0 { outTokens += r.out; decodeMs += r.dm; counted += 1 }
             }
             if promptMs > 50 { out.prefillTokS = readTokens / (promptMs / 1000) }
             if decodeMs > 50 { out.decodeTokS = outTokens / (decodeMs / 1000) }
             if counted > 0 {
                 out.ttftAvgS = (promptMs / 1000) / Double(counted)
             }
+
+            // —— 窗口（主值）：近 5 分钟；空窗回落到最近 3 次有读入的记录 ——
+            let now = Date().timeIntervalSince1970
+            var window = parsed.filter { $0.time > 0 && now - $0.time <= WindowMetrics.windowSeconds }
+            var label = WindowMetrics.windowLabel
+            if window.isEmpty {
+                // time=0（引擎没给时间戳）也参与回落：按时间升序取尾部，未知时间的排在前面。
+                window = Array(parsed.filter { $0.pm > 0 }
+                                     .sorted { $0.time < $1.time }
+                                     .suffix(WindowMetrics.fallbackCount))
+                label = window.isEmpty ? "" : "最近 \(window.count) 次"
+            }
+            if !window.isEmpty {
+                let wRead = window.reduce(0.0) { $0 + $1.read }
+                let wPm = window.reduce(0.0) { $0 + $1.pm }
+                let wOut = window.reduce(0.0) { $0 + $1.out }
+                let wDm = window.reduce(0.0) { $0 + $1.dm }
+                if wPm > 50 { out.windowPrefillTokS = wRead / (wPm / 1000) }
+                if wDm > 50 { out.windowDecodeTokS = wOut / (wDm / 1000) }
+                out.windowLabel = label
+                out.windowRequests = window.count
+            }
         }
         if let live = obj["live"] as? [String: Any],
            let mean = (live["prefill_tok_s_mean"] as? NSNumber)?.doubleValue, mean > 0,
-           out.prefillTokS == nil {
-            out.prefillTokS = mean
+           out.windowPrefillTokS == nil {
+            // 引擎只在请求进行中给这个值：只用来补「刚起、窗口里还没有完整记录」的那一小段。
+            out.windowPrefillTokS = mean
+            if out.windowLabel.isEmpty { out.windowLabel = "当前请求" }
         }
-        out.source = "引擎 /metrics（JSON 累计 · prefill 用 prompt_read）"
+        out.source = "引擎 /metrics（\(out.windowLabel.isEmpty ? "无近期记录" : out.windowLabel) · prefill 用 prompt_read）"
         return out
     }
 }
@@ -488,6 +534,11 @@ final class MetricsStore {
         if let port = row.port, let j = JSONMetrics.fetch(port: port) {
             out.prefillTokS = j.prefillTokS
             out.decodeTokS = j.decodeTokS
+            // 窗口口径（DESIGN.md §3.35）：主显示用这两个，累计值只作对照。
+            out.windowPrefillTokS = j.windowPrefillTokS
+            out.windowDecodeTokS = j.windowDecodeTokS
+            out.windowLabel = j.windowLabel
+            out.windowRequests = j.windowRequests
             out.requests = j.requests
             out.tokensIn = j.tokensIn
             out.tokensOut = j.tokensOut
@@ -508,6 +559,11 @@ final class MetricsStore {
             out.tokensIn = t.tokensIn
             out.tokensOut = t.tokensOut
             out.ttftAvgS = t.ttft
+            // Prometheus 侧只有累计计数器：窗口位填同一份值并如实标为「自本次加载」，
+            // 不假装是近 5 分钟（DESIGN §3.35 的窗口口径只对能给逐次记录的 Strata 生效）。
+            out.windowPrefillTokS = out.prefillTokS
+            out.windowDecodeTokS = out.decodeTokS
+            out.windowLabel = out.hasThroughput ? "自本次加载" : ""
             out.source = "引擎 /metrics（累计计数器）"
         }
 
@@ -525,6 +581,10 @@ final class MetricsStore {
             out.tokensOut = totals.tokensOut
             out.ttftAvgS = totals.ttftAvg
             out.lastRequestAt = totals.lastRequestAt
+            // 日志型引擎（Splash 等）只有累计口径：窗口位填同一份值，标签如实写「自本次加载」。
+            out.windowPrefillTokS = out.prefillTokS
+            out.windowDecodeTokS = out.decodeTokS
+            out.windowLabel = out.hasThroughput ? "自本次加载" : ""
             out.source = "\((MetricsStore.profile(named: profileName)?.displayName) ?? "日志") · 自本次加载起"
         } else if !out.hasThroughput, let recipe = recipe, let logPath = recipe.log {
             out.note = "日志解析不可用（\(logPath)）"

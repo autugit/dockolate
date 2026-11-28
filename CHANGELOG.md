@@ -4,6 +4,45 @@ All notable changes to Dockolate are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/).
 
+## [Unreleased]
+
+### Changed — 速度读数改成窗口口径：近 5 分钟（2026-11-28 用户裁定）
+
+- **用户原话**：「我更想要在 Dockolate 里面看到的是瞬时速度，或者是短期的统计速度。」
+  四个口径里选定：**近 5 分钟窗口；窗口内没有请求就回落到「最近 3 次」**。
+- **为什么**：引擎 `/metrics` 的 `totals` 是自本次加载起的累计，`live` 只在请求进行中才有值。
+  拿累计值当"当前速度"会被历史样本永久污染——实测同一台机同配置，只换请求构成，显示值
+  几千 → 几百 → 几十（短请求 + 前缀缓存命中把分母撑大）。
+- **改成什么**：`JSONMetrics.parse` 额外算一份窗口值（`windowPrefillTokS` / `windowDecodeTokS` /
+  `windowLabel` / `windowRequests`），窗口 = `requests[]` 里 `time >= 现在−300s`；
+  空窗回落 `time` 尾部 3 条。指标行 / 管理页卡片 / `--mgmt-list` 全部改用窗口值并带上标签，
+  累计值退到 tooltip（写「自加载累计」）。Splash 等只能给累计的日志型引擎填同一份值、
+  标签如实写「自本次加载」，不假装是窗口。
+- **验收**：`--self-test-manager` 117 条全过（新增 7 条窗口断言：窗口内只算窗口内、
+  窗口外旧请求只影响累计不影响窗口）。实跑一轮，窗口值与引擎自报对得上。
+- 规范写进了 `docs/DESIGN.md` §3.35，并回头修订了 §3.3 那条「不做两档切换」——那条仍成立，
+  窗口值不新开采样缓冲。
+
+## [1.9.4] — 2026-11-19
+
+### Fixed — 「Dock 图标不动态了」：其实是 Dock 只显示钉住那条静态 icns
+
+- **现象**：升级后 Dock 里那块 Dockolate 一直是一块静态巧克力板，四格水位从不出现。
+- **先排除的事**：`sample` 抓运行实例的栈，`AppDelegate.animate()` 与 `makeDockIcon()` 都在跑
+  —— 采样、绘制、`applicationIconImage` 赋值链路没坏。另在 macOS 27 上写了三个探针
+  （无 icns / 带 Dockolate 的 icns / `dockTile.contentView`），三者都能在 Dock 里正常刷新
+  ⇒ 运行时换 Dock 图标这件事本身在系统上没有失效。
+- **根因**：LaunchAgent 的 `ProgramArguments` **直接 exec 二进制**。这样启动的进程没有被
+  LaunchServices 登记成「运行中的 app 实例」，Dock 不会为它画 `applicationIconImage`，
+  只把钉住的那条 file-tile（bundle 里的静态 icns）显示出来；换个说法：**动态那块根本没出现在
+  Dock 上，不是画错了**。
+- **修**：`ProgramArguments` 改成 `/usr/bin/open -W -a /Applications/Dockolate.app`。
+  `-W` 让 `open` 阻塞到 app 退出，`KeepAlive` 的语义因此不丢。
+  `install.sh` 与 `install-to-applications.sh` 同步；后者遇到旧的「直 exec」plist 会先备份再重写，
+  并重启 agent（可重入，已经是 open 版本的不会再动）。
+- **一次性收尾（Dock 数据不在代码里）**：Dock 上通常还留着一条旧钉住记录（静态图标）＋ 运行实例
+  一块。右键旧的那块 → 选项 → **从程序坞中移除**；再右键正在动的那块 → **在程序坞中保留**。
+
 ## [1.9.3] — 2026-11-18
 
 ### Added — `/v1/hub/status` 带上内存水位（应用方要求）

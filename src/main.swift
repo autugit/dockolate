@@ -1106,9 +1106,10 @@ if CommandLine.arguments.contains("--mgmt-list")
                     for bit in mediaSummaryLine(md) { line += " · " + bit }
                     print("      ↳ " + line + " · " + m.source + (m.note.isEmpty ? "" : "（" + m.note + "）"))
                 } else {
-                    let pf = m.prefillTokS.map { String(format: "%.0f", $0) } ?? "—"
-                    let dc = m.decodeTokS.map { String(format: "%.1f", $0) } ?? "—"
-                    print("      ↳ 运行 \(up) · prefill \(pf) tok/s · decode \(dc) tok/s · \(m.requests) 请求 · 输入/\(m.tokensIn) 输出/\(m.tokensOut) · \(m.source)")
+                    let pf = m.windowPrefillTokS.map { String(format: "%.0f", $0) } ?? "—"
+                    let dc = m.windowDecodeTokS.map { String(format: "%.1f", $0) } ?? "—"
+                    let win = m.windowLabel.isEmpty ? "" : " · \(m.windowLabel)"
+                    print("      ↳ 运行 \(up) · prefill \(pf) tok/s · decode \(dc) tok/s\(win) · \(m.requests) 请求 · 输入/\(m.tokensIn) 输出/\(m.tokensOut) · \(m.source)")
                 }
             }
         }

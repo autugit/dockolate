@@ -179,8 +179,13 @@ final class RuntimeRowView: NSView {
                 // 生图 / 视频：轮次 · 每轮耗时 · 当前这轮的已用时间
                 bits.append(contentsOf: mediaSummaryLine(md))
             } else {
-                bits.append("prefill " + (m.prefillTokS.map { String(format: "%.0f tok/s", $0) } ?? "—"))
-                bits.append("decode " + (m.decodeTokS.map { String(format: "%.1f tok/s", $0) } ?? "—"))
+                // 速度读窗口口径（DESIGN.md §3.35）：主值 = 近 5 分钟，空窗回落最近 3 次；
+                // 累计值退到 tooltip。没有可用窗口时才显示 —。
+                let pf = m.windowPrefillTokS
+                let dc = m.windowDecodeTokS
+                bits.append("prefill " + (pf.map { String(format: "%.0f tok/s", $0) } ?? "—"))
+                bits.append("decode " + (dc.map { String(format: "%.1f tok/s", $0) } ?? "—"))
+                if !m.windowLabel.isEmpty { bits.append(m.windowLabel) }
                 if m.requests > 0 { bits.append("\(m.requests) 次请求") }
                 if m.tokensIn > 0 || m.tokensOut > 0 {
                     bits.append("输入 \(compactCount(m.tokensIn)) / 输出 \(compactCount(m.tokensOut))")
@@ -436,7 +441,7 @@ final class CatalogRowView: NSView {
                 // 生图 / 视频：卡片上只留「几张 / 每张多久 / 当前这一张多久」
                 bits.append(contentsOf: mediaCompactLine(md))
             } else {
-                if let d = mt.decodeTokS { bits.append(String(format: "decode %.0f tok/s", d)) }
+                if let d = mt.windowDecodeTokS { bits.append(String(format: "decode %.0f tok/s", d)) }
                 if mt.requests > 0 { bits.append("\(mt.requests) 请求") }
             }
             if !bits.isEmpty { metricLine = bits.joined(separator: " · ") }
@@ -453,7 +458,10 @@ final class CatalogRowView: NSView {
             if let md = mt.media {
                 detail.append(contentsOf: mediaDetailLines(md).prefix(2))
             } else {
-                if let p = mt.prefillTokS { detail.append(String(format: "prefill %.0f tok/s", p)) }
+                if let p = mt.windowPrefillTokS {
+                    detail.append(String(format: "prefill %.0f tok/s（%@）", p, mt.windowLabel))
+                }
+                if let c = mt.prefillTokS { detail.append(String(format: "自加载累计 %.0f tok/s", c)) }
                 if let t2 = mt.ttftAvgS { detail.append(String(format: "TTFT %.2fs", t2)) }
                 if mt.tokensOut > 0 {
                     detail.append("输出 \(mt.tokensOut >= 1000 ? "\(mt.tokensOut / 1000)k" : "\(mt.tokensOut)")")
@@ -1843,8 +1851,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                                      source: "mlx-serve 日志（自本次启动）")
         metricsByKey = [
             "12345|Some-Chat-Model-27B": RuntimeMetric(uptime: 8123, prefillTokS: 1684, decodeTokS: 53.2,
+                                                      windowPrefillTokS: 2016, windowDecodeTokS: 71.4,
+                                                      windowLabel: "近 5 分钟", windowRequests: 9,
                                                       requests: 42, tokensIn: 184_320, tokensOut: 92_114,
-                                                      ttftAvgS: 0.42, source: "Splash 日志 · 自本次加载起",
+                                                      ttftAvgS: 0.42, source: "引擎 /metrics（近 5 分钟 · prefill 用 prompt_read）",
                                                       lastRequestAt: Date().addingTimeInterval(-42)),
             "12346|Some-Image-Model": RuntimeMetric(uptime: 2630, source: imageMedia.source, media: imageMedia),
             "12347|Some-Video-Model": RuntimeMetric(uptime: 3725, source: videoMedia.source, media: videoMedia),

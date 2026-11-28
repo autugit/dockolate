@@ -173,10 +173,44 @@ final class SelfTest {
             eq("请求数", Double(m.requests), 3)
             eq("输入 token", Double(m.tokensIn), 3000)
             eq("输出 token", Double(m.tokensOut), 600)
+            // 窗口口径（DESIGN.md §3.35）：这份合成数据没有 time ⇒ 回落到最近 3 次
+            eq("回落标签＝最近 3 次", m.windowLabel == "最近 3 次" ? 1 : 0, 1)
+            eq("回落窗口 prefill", m.windowPrefillTokS ?? 0, 2000.0 / 1.5, tol: 0.5)
+            eq("回落窗口 decode", m.windowDecodeTokS ?? 0, 600.0 / 6.0, tol: 0.5)
+            eq("回落窗口计数", Double(m.windowRequests), 3)
             check("运行时间来自 since", (m.uptime ?? 0) > 590 && (m.uptime ?? 0) < 610,
                   String(format: "%.0f s", m.uptime ?? 0))
         } else {
             check("JSON 指标能解析", false)
+        }
+
+        print("== 速度窗口：近 5 分钟 vs 窗口外 ==")
+        let nowTs = Date().timeIntervalSince1970
+        let windowed: [String: Any] = [
+            "since": nowTs - 3600,
+            "totals": ["requests": 4, "prompt_tokens": 0, "output_tokens": 0, "prompt_ms": 0, "decode_ms": 0],
+            "requests": [
+                // 窗口内两条：新读 1000 token / 500 ms ⇒ 2000 tok/s；输出 200 / 2000 ms
+                ["time": nowTs - 30, "prompt_tokens": 1000, "prompt_read": 1000, "prompt_ms": 500,
+                 "output_tokens": 200, "decode_ms": 2000],
+                ["time": nowTs - 60, "prompt_tokens": 1000, "prompt_read": 500, "prompt_ms": 500,
+                 "output_tokens": 200, "decode_ms": 2000],
+                // 窗口外两条（把累计值拖低）：旧的小请求
+                ["time": nowTs - 3000, "prompt_tokens": 100, "prompt_read": 20, "prompt_ms": 400,
+                 "output_tokens": 10, "decode_ms": 2000],
+                ["time": nowTs - 4000, "prompt_tokens": 100, "prompt_read": 20, "prompt_ms": 400,
+                 "output_tokens": 10, "decode_ms": 2000],
+            ],
+        ]
+        if let m = JSONMetrics.parse(windowed) {
+            eq("标签＝近 5 分钟", m.windowLabel == "近 5 分钟" ? 1 : 0, 1)
+            eq("窗口只算窗口内两条（1500/1000ms）", m.windowPrefillTokS ?? 0, 1500.0, tol: 1.0)
+            eq("窗口 decode 只算窗口内", m.windowDecodeTokS ?? 0, 400.0 / 4.0, tol: 0.1)
+            eq("窗口请求数", Double(m.windowRequests), 2)
+            check("累计值被窗口外的旧请求拖低（≠窗口值）", (m.prefillTokS ?? 0) < (m.windowPrefillTokS ?? 0),
+                  String(format: "累计 %.0f < 窗口 %.0f", m.prefillTokS ?? 0, m.windowPrefillTokS ?? 0))
+        } else {
+            check("窗口口径能解析", false)
         }
         check("不是 Strata 形状的 JSON 不认", JSONMetrics.parse(["foo": 1]) == nil)
 
