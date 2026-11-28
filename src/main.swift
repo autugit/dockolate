@@ -1109,7 +1109,7 @@ if CommandLine.arguments.contains("--mgmt-list")
                     let pf = m.windowPrefillTokS.map { String(format: "%.0f", $0) } ?? "—"
                     let dc = m.windowDecodeTokS.map { String(format: "%.1f", $0) } ?? "—"
                     let win = m.windowLabel.isEmpty ? "" : " · \(m.windowLabel)"
-                    print("      ↳ 运行 \(up) · prefill \(pf) tok/s · decode \(dc) tok/s\(win) · \(m.requests) 请求 · 输入/\(m.tokensIn) 输出/\(m.tokensOut) · \(m.source)")
+                    print("      ↳ 运行 \(up) · prefill \(pf) tok/s · decode \(dc) tok/s\(win) · \(m.windowRequests) 请求 · 输入/\(m.windowTokensIn) 输出/\(m.windowTokensOut) · \(m.source)")
                 }
             }
         }

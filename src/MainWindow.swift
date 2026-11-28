@@ -186,9 +186,11 @@ final class RuntimeRowView: NSView {
                 bits.append("prefill " + (pf.map { String(format: "%.0f tok/s", $0) } ?? "—"))
                 bits.append("decode " + (dc.map { String(format: "%.1f tok/s", $0) } ?? "—"))
                 if !m.windowLabel.isEmpty { bits.append(m.windowLabel) }
-                if m.requests > 0 { bits.append("\(m.requests) 次请求") }
-                if m.tokensIn > 0 || m.tokensOut > 0 {
-                    bits.append("输入 \(compactCount(m.tokensIn)) / 输出 \(compactCount(m.tokensOut))")
+                // 标签是窗口，后面这几个数也必须同口径（否则「近 5 分钟 · 15 请求」会把自加载累计
+                // 当成窗口量读，实测窗口内是 12 次、累计是 15 次）。累计量留在 tooltip。
+                if m.windowRequests > 0 { bits.append("\(m.windowRequests) 次请求") }
+                if m.windowTokensIn > 0 || m.windowTokensOut > 0 {
+                    bits.append("输入 \(compactCount(m.windowTokensIn)) / 输出 \(compactCount(m.windowTokensOut))")
                 }
                 // 文件缓存里的权重（llama.cpp/Strata 的 --mmap-experts 会把它顶到几十 GB）：
                 // 它占着内存但系统能回收，所以与上面的「驻留」分开说

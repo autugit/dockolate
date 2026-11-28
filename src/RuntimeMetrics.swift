@@ -52,6 +52,8 @@ struct RuntimeMetric {
     var windowDecodeTokS: Double? = nil
     var windowLabel: String = ""          // "近 5 分钟" / "最近 3 次"；空串 = 窗口与回落都没有可用记录
     var windowRequests: Int = 0
+    var windowTokensIn: Int = 0
+    var windowTokensOut: Int = 0
     var requests: Int = 0
     var tokensIn: Int = 0
     var tokensOut: Int = 0
@@ -447,6 +449,8 @@ enum JSONMetrics {
                 if wDm > 50 { out.windowDecodeTokS = wOut / (wDm / 1000) }
                 out.windowLabel = label
                 out.windowRequests = window.count
+                out.windowTokensIn = Int(wRead)
+                out.windowTokensOut = Int(wOut)
             }
         }
         if let live = obj["live"] as? [String: Any],
@@ -539,6 +543,8 @@ final class MetricsStore {
             out.windowDecodeTokS = j.windowDecodeTokS
             out.windowLabel = j.windowLabel
             out.windowRequests = j.windowRequests
+            out.windowTokensIn = j.windowTokensIn
+            out.windowTokensOut = j.windowTokensOut
             out.requests = j.requests
             out.tokensIn = j.tokensIn
             out.tokensOut = j.tokensOut
