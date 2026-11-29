@@ -4,7 +4,29 @@ All notable changes to Dockolate are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/).
 
-## [Unreleased]
+## [1.9.5] — 2026-11-29
+
+### Fixed — prefill 读数被「缓存续写」拖到个位数（用户报 11 tok/s）
+
+- **现象**：运行时指标行偶尔出现 `prefill 11 tok/s`，而同一引擎刚读过长 prompt 时是四位数。
+- **根因**：`prompt_ms` 是引擎的**整个 prompt 阶段**（准入、前缀缓存恢复、首 token 调度都在里面），
+  `prompt_read` 只数**真正读进来的** token。两者口径不对等：前缀缓存命中 99% 的请求只读几个 token，
+  prompt 阶段照样要走完（几十毫秒到一秒多）⇒ 除出来是几到几十 tok/s。几条这样的请求落进 5 分钟窗口，
+  均值就掉到十几。引擎自己的 Prometheus 计数器（`(prompt_tokens − reused) ÷ prompt_ms`）也是这个口径。
+- **改成什么**：加一道样本门槛（`PrefillSample`）——只有新读 token 足够多的请求参与 prefill 平均；
+  被挡掉的请求照常计入请求数 / 输入输出 / decode。窗口里一条合格样本都没有时（长时间只做缓存续写），
+  prefill 单独回落到最近 3 条有新增输入的样本并如实标注来源；一条都没有就显示 `—`，不编数字。
+  Splash 的日志口径（`(input − cached − deduplicated) ÷ TTFT`）走同一条门槛。
+- **验收**：`--self-test-manager` 130 条全过（新增 4 条：缓存续写不进 prefill、纯缓存窗口回落、
+  无合格样本显示 —、窗口外旧样本仍能拖低累计）。真实 `/metrics` 对账：现场那几条只读 5 token 的请求
+  旧算法算出不足 10 tok/s，新算法改用最近有新增输入的样本，读数与引擎不缓存时同量级。
+
+### Changed — 运行时指标行不显示口径提示（2026-11-29 用户令）
+
+- **用户原话**：「【近五分钟、映射多少 G】这些信息不需要显示在运行时部分。」
+- 指标行只留读数：`运行 … · prefill … · decode … · N 次请求 · 输入 … / 输出 …`。
+  窗口口径、prefill 样本说明、`自本次加载累计` 全部移进 tooltip 与展开区；`--mgmt-list` 同步去掉窗口标签。
+  映射（文件缓存里的权重，可回收）继续留在内存蓄水池与图例里，不上运行时行。
 
 ### Changed — 速度读数改成窗口口径：近 5 分钟（2026-11-28 用户裁定）
 

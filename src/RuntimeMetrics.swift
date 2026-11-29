@@ -51,6 +51,9 @@ struct RuntimeMetric {
     var windowPrefillTokS: Double? = nil
     var windowDecodeTokS: Double? = nil
     var windowLabel: String = ""          // "近 5 分钟" / "最近 3 次"；空串 = 窗口与回落都没有可用记录
+    /// prefill 这一项自己的来源（它比另外几项多一道样本门槛，见 `PrefillSample`）：
+    /// "近 5 分钟" / "最近 N 次有新增输入" / "当前请求" / "自本次加载"；空串 = 没有 prefill 读数。
+    var prefillLabel: String = ""
     var windowRequests: Int = 0
     var windowTokensIn: Int = 0
     var windowTokensOut: Int = 0
@@ -151,7 +154,9 @@ final class SplashLogProfile: LogSessionProfile {
         totals.ttftCount += 1
         totals.decodeSeconds += Double(output) / rate
         let fresh = max(0, input - cached - dedup)
-        if fresh > 0, ttft > 0.02 {
+        // 与 Strata 同一条样本门槛（PrefillSample）：TTFT 里含准入、缓存恢复、首 token 调度这些
+        // 固定开销，新读 token 太少时除出来的不是速度。少于门槛的请求只计请求数 / 输出，不进 prefill。
+        if PrefillSample.usable(read: Double(fresh), promptMs: ttft * 1000) {
             totals.prefillTokens += fresh
             totals.prefillSeconds += ttft
         }
@@ -381,6 +386,26 @@ enum WindowMetrics {
     static let windowLabel = "近 5 分钟"
 }
 
+/// prefill 读数的样本门槛（2026-11-29 用户报「怎么会是 11 tok/s」后加）。
+///
+/// 为什么需要：`prompt_ms` 是引擎的**整个 prompt 阶段**——准入、前缀缓存恢复、首 token 调度
+/// 都在里面；`prompt_read` 却只数**真正读进来的** token。两者口径不对等：
+/// 一条 prompt 几百 token、缓存命中九成的请求只读个位数 token，prompt 阶段照样要花
+/// 几十毫秒到一秒多，除出来是几到几十 tok/s —— 这既不是读取速度，也不是模型慢，
+/// 而是「分子只数新增、分母含全部开销」。混进 5 分钟窗口，均值就掉到十几 tok/s。
+///
+/// 判据：只让「读入量足够把固定开销摊薄」的请求参与 prefill 平均。
+/// 被挡掉的请求照常计入请求数 / 输入输出 token / decode（那些不受此门槛影响）。
+enum PrefillSample {
+    /// 新读 token 的下限：低于它，prompt 阶段被固定开销支配。
+    static let minReadTokens: Double = 128
+    /// prompt 阶段总时长的下限（毫秒）：太短连计时分辨力都不够。
+    static let minPromptMs: Double = 50
+    static func usable(read: Double, promptMs: Double) -> Bool {
+        read >= minReadTokens && promptMs >= minPromptMs
+    }
+}
+
 enum JSONMetrics {
     static func fetch(port: Int) -> RuntimeMetric? {
         guard let body = LocalHTTP.body(port: port, path: "/metrics", timeoutMs: 800,
@@ -420,10 +445,10 @@ enum JSONMetrics {
             var readTokens = 0.0, promptMs = 0.0, outTokens = 0.0, decodeMs = 0.0
             var counted = 0
             for r in parsed {
-                if r.read > 0, r.pm > 0 { readTokens += r.read; promptMs += r.pm }
+                if PrefillSample.usable(read: r.read, promptMs: r.pm) { readTokens += r.read; promptMs += r.pm }
                 if r.out > 0, r.dm > 0 { outTokens += r.out; decodeMs += r.dm; counted += 1 }
             }
-            if promptMs > 50 { out.prefillTokS = readTokens / (promptMs / 1000) }
+            if promptMs >= PrefillSample.minPromptMs { out.prefillTokS = readTokens / (promptMs / 1000) }
             if decodeMs > 50 { out.decodeTokS = outTokens / (decodeMs / 1000) }
             if counted > 0 {
                 out.ttftAvgS = (promptMs / 1000) / Double(counted)
@@ -440,17 +465,33 @@ enum JSONMetrics {
                                      .suffix(WindowMetrics.fallbackCount))
                 label = window.isEmpty ? "" : "最近 \(window.count) 次"
             }
+            // prefill 另过一道样本门槛（PrefillSample）：缓存命中占绝大多数的请求，
+            // prompt 阶段几乎全是缓存开销，混进来会把均值拉到十几 tok/s。
+            // 窗口里一条合格的都没有时（长时间只做缓存续写），单独回落到最近 3 条合格样本；
+            // 请求数 / 输入输出 / decode 仍按上面那一组（窗口或最近 3 次）。
+            var prefillSamples = window.filter { PrefillSample.usable(read: $0.read, promptMs: $0.pm) }
+            var prefillBasis = label
+            if prefillSamples.isEmpty {
+                prefillSamples = Array(parsed.filter { PrefillSample.usable(read: $0.read, promptMs: $0.pm) }
+                                             .sorted { $0.time < $1.time }
+                                             .suffix(WindowMetrics.fallbackCount))
+                prefillBasis = prefillSamples.isEmpty ? "" : "最近 \(prefillSamples.count) 次有新增输入"
+            }
             if !window.isEmpty {
                 let wRead = window.reduce(0.0) { $0 + $1.read }
-                let wPm = window.reduce(0.0) { $0 + $1.pm }
                 let wOut = window.reduce(0.0) { $0 + $1.out }
                 let wDm = window.reduce(0.0) { $0 + $1.dm }
-                if wPm > 50 { out.windowPrefillTokS = wRead / (wPm / 1000) }
                 if wDm > 50 { out.windowDecodeTokS = wOut / (wDm / 1000) }
                 out.windowLabel = label
                 out.windowRequests = window.count
                 out.windowTokensIn = Int(wRead)
                 out.windowTokensOut = Int(wOut)
+            }
+            if !prefillSamples.isEmpty {
+                let pRead = prefillSamples.reduce(0.0) { $0 + $1.read }
+                let pMs = prefillSamples.reduce(0.0) { $0 + $1.pm }
+                out.windowPrefillTokS = pRead / (pMs / 1000)
+                out.prefillLabel = prefillBasis
             }
         }
         if let live = obj["live"] as? [String: Any],
@@ -458,6 +499,7 @@ enum JSONMetrics {
            out.windowPrefillTokS == nil {
             // 引擎只在请求进行中给这个值：只用来补「刚起、窗口里还没有完整记录」的那一小段。
             out.windowPrefillTokS = mean
+            out.prefillLabel = "当前请求"
             if out.windowLabel.isEmpty { out.windowLabel = "当前请求" }
         }
         out.source = "引擎 /metrics（\(out.windowLabel.isEmpty ? "无近期记录" : out.windowLabel) · prefill 用 prompt_read）"
@@ -570,6 +612,7 @@ final class MetricsStore {
             out.windowPrefillTokS = out.prefillTokS
             out.windowDecodeTokS = out.decodeTokS
             out.windowLabel = out.hasThroughput ? "自本次加载" : ""
+            out.prefillLabel = out.prefillTokS == nil ? "" : "自本次加载"
             out.source = "引擎 /metrics（累计计数器）"
         }
 
@@ -591,6 +634,7 @@ final class MetricsStore {
             out.windowPrefillTokS = out.prefillTokS
             out.windowDecodeTokS = out.decodeTokS
             out.windowLabel = out.hasThroughput ? "自本次加载" : ""
+            out.prefillLabel = out.prefillTokS == nil ? "" : "自本次加载"
             out.source = "\((MetricsStore.profile(named: profileName)?.displayName) ?? "日志") · 自本次加载起"
         } else if !out.hasThroughput, let recipe = recipe, let logPath = recipe.log {
             out.note = "日志解析不可用（\(logPath)）"

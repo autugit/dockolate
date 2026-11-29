@@ -168,14 +168,15 @@ final class SelfTest {
             ],
         ]
         if let m = JSONMetrics.parse(json) {
-            eq("prefill 用 prompt_read ÷ prompt_ms", m.prefillTokS ?? 0, 2000.0 / 1.5, tol: 0.5)
+            // prefill 样本门槛（PrefillSample）：read=100 那条不够 128，不进 prefill 平均
+            eq("prefill 用 prompt_read ÷ prompt_ms（样本门槛内）", m.prefillTokS ?? 0, 1900.0 / 1.4, tol: 0.5)
             eq("decode 用 output ÷ decode_ms", m.decodeTokS ?? 0, 600.0 / 6.0, tol: 0.5)
             eq("请求数", Double(m.requests), 3)
             eq("输入 token", Double(m.tokensIn), 3000)
             eq("输出 token", Double(m.tokensOut), 600)
             // 窗口口径（DESIGN.md §3.35）：这份合成数据没有 time ⇒ 回落到最近 3 次
             eq("回落标签＝最近 3 次", m.windowLabel == "最近 3 次" ? 1 : 0, 1)
-            eq("回落窗口 prefill", m.windowPrefillTokS ?? 0, 2000.0 / 1.5, tol: 0.5)
+            eq("回落窗口 prefill", m.windowPrefillTokS ?? 0, 1900.0 / 1.4, tol: 0.5)
             eq("回落窗口 decode", m.windowDecodeTokS ?? 0, 600.0 / 6.0, tol: 0.5)
             eq("回落窗口计数", Double(m.windowRequests), 3)
             check("运行时间来自 since", (m.uptime ?? 0) > 590 && (m.uptime ?? 0) < 610,
@@ -195,10 +196,10 @@ final class SelfTest {
                  "output_tokens": 200, "decode_ms": 2000],
                 ["time": nowTs - 60, "prompt_tokens": 1000, "prompt_read": 500, "prompt_ms": 500,
                  "output_tokens": 200, "decode_ms": 2000],
-                // 窗口外两条（把累计值拖低）：旧的小请求
-                ["time": nowTs - 3000, "prompt_tokens": 100, "prompt_read": 20, "prompt_ms": 400,
+                // 窗口外两条（把累计值拖低）：旧的慢请求（新读 200 / 400 ms ⇒ 500 tok/s）
+                ["time": nowTs - 3000, "prompt_tokens": 200, "prompt_read": 200, "prompt_ms": 400,
                  "output_tokens": 10, "decode_ms": 2000],
-                ["time": nowTs - 4000, "prompt_tokens": 100, "prompt_read": 20, "prompt_ms": 400,
+                ["time": nowTs - 4000, "prompt_tokens": 200, "prompt_read": 200, "prompt_ms": 400,
                  "output_tokens": 10, "decode_ms": 2000],
             ],
         ]
@@ -213,6 +214,76 @@ final class SelfTest {
             check("窗口口径能解析", false)
         }
         check("不是 Strata 形状的 JSON 不认", JSONMetrics.parse(["foo": 1]) == nil)
+
+        // 2026-11-29 用户报「居然会出现 11 tok/s」：现场是缓存续写把 prefill 均值拖到个位数。
+        // 真实记录：一条读了 3,486 个新 token（1,416.6 ms），另几条只读 5 个 token、prompt 阶段
+        // 却花 69–1,293 ms（那几乎全是缓存恢复/准入开销）。旧算法 (3486+10)/(1.4166+1.2474+0.0687)
+        // = 1,279 tok/s；混进更多缓存续写就掉到十几。
+        print("== prefill 样本门槛：缓存续写不拖低读数（2026-11-29 用户报 11 tok/s）==")
+        let cachedMix: [String: Any] = [
+            "since": nowTs - 3600,
+            "totals": ["requests": 3, "prompt_tokens": 0, "output_tokens": 0, "prompt_ms": 0, "decode_ms": 0],
+            "requests": [
+                ["time": nowTs - 30, "prompt_tokens": 3486, "prompt_read": 3486, "prompt_ms": 1416.6,
+                 "output_tokens": 4625, "decode_ms": 43872.4],
+                ["time": nowTs - 100, "prompt_tokens": 336, "prompt_read": 5, "prompt_ms": 1247.4,
+                 "output_tokens": 1718, "decode_ms": 13663.9],
+                ["time": nowTs - 120, "prompt_tokens": 335, "prompt_read": 5, "prompt_ms": 68.7,
+                 "output_tokens": 2373, "decode_ms": 16715.3],
+            ],
+        ]
+        if let m = JSONMetrics.parse(cachedMix) {
+            eq("只认真读了新输入的那条（3486/1.4166s）", m.windowPrefillTokS ?? 0, 3486.0 / 1.4166, tol: 1.0)
+            check("缓存续写不进 prefill", (m.windowPrefillTokS ?? 0) > 2000,
+                  String(format: "%.0f tok/s（旧算法 %.0f）", m.windowPrefillTokS ?? 0, 3496.0 / 2.7327))
+            eq("decode 仍算窗口内全部三条", m.windowDecodeTokS ?? 0, 8716.0 / 74.2516, tol: 0.5)
+            eq("请求数仍算全部三条", Double(m.windowRequests), 3)
+            eq("输入 token 仍是窗口内全部新读", Double(m.windowTokensIn), 3496)
+            eqS("prefill 来源＝近 5 分钟", m.prefillLabel, "近 5 分钟")
+        } else {
+            check("缓存续写样本能解析", false)
+        }
+
+        // 窗口里全是缓存续写（长时间只续写同一个会话）：prefill 单独回落到最近一条合格样本，
+        // 请求数 / decode 仍按窗口。这是「prefill —」与「拿 5 token 除以 1.2 秒」之间的折中。
+        let cacheOnly: [String: Any] = [
+            "since": nowTs - 3600,
+            "totals": ["requests": 3, "prompt_tokens": 0, "output_tokens": 0, "prompt_ms": 0, "decode_ms": 0],
+            "requests": [
+                ["time": nowTs - 900, "prompt_tokens": 816, "prompt_read": 816, "prompt_ms": 2848.5,
+                 "output_tokens": 1662, "decode_ms": 11560.0],
+                ["time": nowTs - 60, "prompt_tokens": 336, "prompt_read": 5, "prompt_ms": 1247.4,
+                 "output_tokens": 1718, "decode_ms": 13663.9],
+                ["time": nowTs - 90, "prompt_tokens": 338, "prompt_read": 5, "prompt_ms": 1293.3,
+                 "output_tokens": 3000, "decode_ms": 23001.4],
+            ],
+        ]
+        if let m = JSONMetrics.parse(cacheOnly) {
+            eq("窗口无合格样本 ⇒ prefill 回落最近一条 (816/2.8485s)", m.windowPrefillTokS ?? 0, 816.0 / 2.8485, tol: 0.5)
+            eqS("回落来源如实写", m.prefillLabel, "最近 1 次有新增输入")
+            eq("窗口请求数只数窗口内两条", Double(m.windowRequests), 2)
+            eq("窗口 decode 只算窗口内", m.windowDecodeTokS ?? 0, 4718.0 / 36.6653, tol: 0.5)
+        } else {
+            check("纯缓存续写样本能解析", false)
+        }
+
+        // 一条合格样本都没有：prefill 不编数字，decode 照常。
+        let cacheOnlyNoFallback: [String: Any] = [
+            "since": nowTs - 3600,
+            "totals": ["requests": 1, "prompt_tokens": 0, "output_tokens": 0, "prompt_ms": 0, "decode_ms": 0],
+            "requests": [
+                ["time": nowTs - 60, "prompt_tokens": 336, "prompt_read": 5, "prompt_ms": 1247.4,
+                 "output_tokens": 1718, "decode_ms": 13663.9],
+            ],
+        ]
+        if let m = JSONMetrics.parse(cacheOnlyNoFallback) {
+            check("没有合格样本 ⇒ prefill 为 —（不拿 5 token 算速度）", m.windowPrefillTokS == nil,
+                  String(format: "%.1f", m.windowPrefillTokS ?? -1))
+            check("decode 不受影响", (m.windowDecodeTokS ?? 0) > 100, String(format: "%.1f", m.windowDecodeTokS ?? 0))
+            check("prefill 来源留空", m.prefillLabel.isEmpty, m.prefillLabel)
+        } else {
+            check("单条缓存续写能解析", false)
+        }
 
         print("== 目录归组与对账 ==")
         // 真实形态：主权重在 `<模型目录>/transformer`，部件在同级 vae / text_encoder 下

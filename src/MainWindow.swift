@@ -156,8 +156,7 @@ final class RuntimeRowView: NSView {
 
     func update(name: String, engine: String, state: ModelState, memGB: Double,
                 metric: RuntimeMetric?, action: ModelActionRunner.State?,
-                canStop: Bool = true, busy: Bool = false, blockedReason: String? = nil,
-                mappedGiB: Double = 0) {
+                canStop: Bool = true, busy: Bool = false, blockedReason: String? = nil) {
         nameLabel.stringValue = name
         engineLabel.stringValue = engine.isEmpty ? "" : "· " + engine
         pill.update(state.text, color: state.color)
@@ -180,22 +179,17 @@ final class RuntimeRowView: NSView {
                 bits.append(contentsOf: mediaSummaryLine(md))
             } else {
                 // 速度读窗口口径（DESIGN.md §3.35）：主值 = 近 5 分钟，空窗回落最近 3 次；
-                // 累计值退到 tooltip。没有可用窗口时才显示 —。
+                // 口径提示不上这一行（2026-11-29 用户令：「近 5 分钟」「映射多少 G」不需要显示在运行时部分），
+                // 改挂在 tooltip 与展开区的「数据来源」里。
                 let pf = m.windowPrefillTokS
                 let dc = m.windowDecodeTokS
                 bits.append("prefill " + (pf.map { String(format: "%.0f tok/s", $0) } ?? "—"))
                 bits.append("decode " + (dc.map { String(format: "%.1f tok/s", $0) } ?? "—"))
-                if !m.windowLabel.isEmpty { bits.append(m.windowLabel) }
                 // 标签是窗口，后面这几个数也必须同口径（否则「近 5 分钟 · 15 请求」会把自加载累计
                 // 当成窗口量读，实测窗口内是 12 次、累计是 15 次）。累计量留在 tooltip。
                 if m.windowRequests > 0 { bits.append("\(m.windowRequests) 次请求") }
                 if m.windowTokensIn > 0 || m.windowTokensOut > 0 {
                     bits.append("输入 \(compactCount(m.windowTokensIn)) / 输出 \(compactCount(m.windowTokensOut))")
-                }
-                // 文件缓存里的权重（llama.cpp/Strata 的 --mmap-experts 会把它顶到几十 GB）：
-                // 它占着内存但系统能回收，所以与上面的「驻留」分开说
-                if mappedGiB > 0.5 {
-                    bits.append(String(format: "映射 %.1f GB（可回收）", mappedGiB))
                 }
             }
         } else {
@@ -205,6 +199,11 @@ final class RuntimeRowView: NSView {
             bits.append(actionText(a))
         }
         metricLine.stringValue = bits.joined(separator: " · ")
+        if let m = metric, m.media == nil {
+            metricLine.toolTip = runtimeMetricTooltip(m)
+        } else {
+            metricLine.toolTip = nil
+        }
 
         // 展开区：来源 / 端口与 pid / 备注
         var d: [String] = []
@@ -221,7 +220,7 @@ final class RuntimeRowView: NSView {
             } else {
                 d.append("本次加载后还没有请求")
             }
-            d.append("说明：平均值从「本次加载」起算；命中前缀缓存的请求不计入 prefill 平均（那部分没重算）")
+            d.append("口径：速度与计数取近 5 分钟内的请求（无近期请求时取最近 3 次）；prefill 只统计真正读了新输入的请求")
         } else {
             d.append("未配置日志 / /metrics 指标来源 —— 在 registry.json 的 recipes 里填 log + metrics 即可")
             d.append("生图 / 视频服务填 media（comfyui 或 mlxserve），就会改显示轮次与每轮耗时")
@@ -251,6 +250,21 @@ final class RuntimeRowView: NSView {
         case .idle:             return a.detail
         }
     }
+}
+
+/// 运行时指标行的 tooltip：口径不放行上，挂这里（2026-11-29 用户令：运行时部分不显示
+/// 「近 5 分钟」「映射多少 GB」这类口径提示）。
+private func runtimeMetricTooltip(_ m: RuntimeMetric) -> String {
+    var lines = ["prefill / decode / 请求 / token：近 5 分钟内的请求；窗口里没有请求时取最近 3 次。"]
+    if !m.prefillLabel.isEmpty { lines.append("prefill 这条读数的来源：\(m.prefillLabel)。") }
+    lines.append("prefill 只统计真正读了新输入的请求：前缀缓存命中占绝大多数的请求，prompt 阶段几乎全是"
+                 + "缓存开销，算进去会出现十几 tok/s 的假数（分子只数新增 token，分母却含全部开销）。")
+    var totals: [String] = []
+    if let p = m.prefillTokS { totals.append(String(format: "prefill %.0f tok/s", p)) }
+    if let d = m.decodeTokS { totals.append(String(format: "decode %.1f tok/s", d)) }
+    if m.requests > 0 { totals.append("\(m.requests) 次请求") }
+    if !totals.isEmpty { lines.append("自本次加载累计：" + totals.joined(separator: " · ")) }
+    return lines.joined(separator: "\n")
 }
 
 private func compactCount(_ n: Int) -> String {
@@ -461,7 +475,7 @@ final class CatalogRowView: NSView {
                 detail.append(contentsOf: mediaDetailLines(md).prefix(2))
             } else {
                 if let p = mt.windowPrefillTokS {
-                    detail.append(String(format: "prefill %.0f tok/s（%@）", p, mt.windowLabel))
+                    detail.append(String(format: "prefill %.0f tok/s（%@）", p, mt.prefillLabel.isEmpty ? mt.windowLabel : mt.prefillLabel))
                 }
                 if let c = mt.prefillTokS { detail.append(String(format: "自加载累计 %.0f tok/s", c)) }
                 if let t2 = mt.ttftAvgS { detail.append(String(format: "TTFT %.2fs", t2)) }
@@ -1427,7 +1441,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             row.update(name: e.title, engine: e.engineName,
                        state: e.state, memGB: residentGB, metric: metric, action: act,
                        canStop: e.canStop, busy: (act?.phase.isBusy ?? false),
-                       blockedReason: e.blockedReason, mappedGiB: tree?.mappedGiB ?? 0)
+                       blockedReason: e.blockedReason)
             row.isHidden = false
             ordered.append(row)
         }

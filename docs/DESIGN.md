@@ -253,17 +253,25 @@
 
 | 位置 | 显示 | 判据 |
 |---|---|---|
-| 运行中模型的指标行 | `prefill 2,100 tok/s · decode 96.4 tok/s · 近 5 分钟 · N 次请求` | 窗口值优先 |
-| 窗口内无请求 | 同上，label 变 `最近 3 次` | 回落 |
+| 运行中模型的指标行 | `prefill 2,100 tok/s · decode 96.4 tok/s · N 次请求 · 输入 … / 输出 …` | 窗口值优先；**不带口径标签**（2026-11-29 用户令） |
+| 窗口内无请求 | 同上，内部回落最近 3 次 | 回落 |
 | 窗口与回落都没有（只加载过、没跑过请求） | `prefill — · decode —` | 不编 |
-| tooltip / 详情面板 | 窗口值 + `自本次加载累计 X` 两个都给 | 累计不再当主值 |
+| tooltip / 详情面板 / `--mgmt-list` | 窗口口径说明 + `prefill 读数来源` + `自本次加载累计 X` | 累计不再当主值 |
 
 口径细节：
 - 窗口 = `/metrics.requests[]` 中 `time >= 现在 − 300 秒` 的条目；`prefill = Σprompt_read ÷ Σprompt_ms`，
   `decode = Σoutput_tokens ÷ Σdecode_ms`（与引擎自己的算法一致，`prompt_read` 已剔除前缀缓存）。
+- **prefill 另过一道样本门槛**（2026-11-29 用户报「居然会出现 11 tok/s」后加，`PrefillSample`）：
+  `prompt_ms` 是整个 prompt 阶段（准入、缓存恢复、首 token 调度都在里面），`prompt_read` 只数真正读进来的
+  token——前缀缓存命中 99% 的请求只读几个 token，prompt 阶段却照样要走完，除出来的**不是速度**。
+  所以只有新读 token ≥128 的请求参与 prefill 平均；它们照常计入请求数 / 输入输出 / decode。
+  窗口里没有合格样本时，prefill 单独回落到最近 3 条有新增输入的样本（`prefillLabel` 如实标注）；
+  一条都没有就 `—`。Splash 的日志口径（`(input − cached − deduplicated) ÷ TTFT`）走同一条门槛。
 - 回落的"最近 3 次"按 `time` 取尾部 3 条**非空**记录（`prompt_ms > 0`）。
 - ⛔ 不显示纯瞬时值：引擎的 `live.tok_s` 在 token 数少时抖动大（同一请求内 116.6 → 117.9 → …），
   且空闲即消失，做不了"停下来还能看刚才的表现"。
+- ⛔ 运行时行不显示「近 5 分钟」「映射多少 GB」（2026-11-29 用户令）：口径进 tooltip / 展开区，
+  映射继续留在内存蓄水池与图例里。
 
 ---
 
