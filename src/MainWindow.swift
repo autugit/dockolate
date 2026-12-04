@@ -561,8 +561,32 @@ final class CatalogRowView: NSView {
 
 enum HubPolicies {
     private(set) static var registry = HubRegistry.load()
+    private static var registryWatch: Timer?
+    private static var lastRegistryMtime: Date?
 
     static func refresh() { registry = HubRegistry.load() }
+
+    /// registry.json 热加载：5 s 一拍比 mtime，变了就自动刷新策略缓存。
+    /// 治「改了注册表必须重启 GUI 进程才生效」的老坑——serve 侧本来就每请求 load，
+    /// GUI 的静态缓存是唯一 stale 点。幂等（重复调用无操作）。
+    static func startRegistryWatch() {
+        guard registryWatch == nil else { return }
+        lastRegistryMtime = registryMtime()
+        let t = Timer(timeInterval: 5.0, repeats: true) { _ in
+            let m = registryMtime()
+            if let m, m != lastRegistryMtime {
+                lastRegistryMtime = m
+                refresh()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        registryWatch = t
+    }
+
+    private static func registryMtime() -> Date? {
+        let a = try? FileManager.default.attributesOfItem(atPath: SupportDir.registry)
+        return a?[.modificationDate] as? Date
+    }
 
     static func policy(for entry: CatalogEntry) -> HubPolicyEntry? {
         registry.entry(for: entry.id, recipe: entry.recipe?.id)

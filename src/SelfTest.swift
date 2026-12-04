@@ -511,6 +511,31 @@ final class SelfTest {
             engineAuthHeaders(port: 8, apiKeys: [:], env: ["DOCKOLATE_KEY": "k-global"])["Authorization"] ?? "-",
             "Bearer k-global")
 
+        // 一步登记：model.add 连带写对外条目（纯函数断言）
+        let existingModels: [[String: Any]] = [
+            ["id": "big-a", "group": "main", "exposed": true],
+            ["id": "big-b", "group": "main", "exposed": true],
+            ["id": "asr.x", "group": "audio", "exposed": true],
+        ]
+        let recipeChat: [String: Any] = ["id": "omlx-new-35b", "engine": "oMLX", "port": 8001, "category": "chat"]
+        let d1 = AdminAPI.deriveModelEntry(recipe: recipeChat, existingModels: existingModels)
+        check("chat recipe → main 组条目（exposed / 不驻留 / 引擎名小写）",
+              (d1.entry["group"] as? String) == "main" && (d1.entry["exposed"] as? Bool) == true
+              && (d1.entry["resident"] as? Bool) == false && (d1.entry["engine"] as? String) == "omlx")
+        eqS("main 条目指向既有 main 的互斥（双向写入由调用方做）",
+            d1.mutexWith.sorted().joined(separator: ","), "big-a,big-b")
+        check("缺 upstream_model / context_window 出警告",
+              d1.warnings.contains { $0.contains("upstream_model") } && d1.warnings.contains { $0.contains("context_window") })
+        let d2 = AdminAPI.deriveModelEntry(recipe: ["id": "img-x", "engine": "ComfyUI", "port": 8188, "category": "image"],
+                                           existingModels: existingModels)
+        check("非 chat recipe → group=category、无互斥",
+              (d2.entry["group"] as? String) == "image" && d2.mutexWith.isEmpty)
+        let d3 = AdminAPI.deriveModelEntry(recipe: recipeChat, existingModels: existingModels,
+                                           override: ["id": "Acme-35B", "upstream_model": "X-35B", "context_window": 1048576])
+        eqS("entry override 改对外 id", (d3.entry["id"] as? String) ?? "-", "Acme-35B")
+        check("override 补齐两字段后不再警告",
+              !d3.warnings.contains { $0.contains("upstream_model") } && !d3.warnings.contains { $0.contains("context_window") })
+
         let runningA = [ProviderRunningModel(id: "big-a", port: 18000)]
         let swapPlan = cat.swapPlan(target: cat.model(id: "big-b")!, running: runningA)
         eqS("互换：在跑的互斥模型成为 blocker",

@@ -597,6 +597,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         // 程序本体被改动过就提示一次（只报告不阻断；见 src/Doctor.swift）
         Doctor.warnIfTampered()
+        // registry.json 热加载：GUI 不再需要因注册表变更而重启（1.9.6 契约）
+        HubPolicies.startRegistryWatch()
         mainWindow = MainWindowController()
         mainWindow.sampleProvider = { [weak self] in self?.display ?? Sample() }
         invWindow = InventoryWindowController()

@@ -339,6 +339,55 @@ enum AdminAPI {
 
     // MARK: - model.add / update / remove
 
+    /// 一步登记：从 recipe 派生对外 models[] 条目（纯函数，SelfTest 断言）。
+    ///
+    /// 口径：category chat（或缺省）→ group "main"，并与其它 exposed 的 main 组模型互斥
+    /// （调用方负责双向写入）；其余 category → group = category（aux 车道，不进选单）。
+    /// 缺省 exposed=true / resident=false / priority=0 / auto_start=false / restart_on_crash=false。
+    /// `override`（即 model.add 的 "entry"）可覆盖或补充任意条目字段：
+    /// id / upstream_model / context_window / max_tokens / input / thinking / aliases / title / lane 等。
+    static func deriveModelEntry(recipe: [String: Any], existingModels: [[String: Any]],
+                                 override: [String: Any] = [:]) -> (entry: [String: Any], mutexWith: [String], warnings: [String]) {
+        let rid = (recipe["id"] as? String) ?? ""
+        var entry: [String: Any] = [
+            "id": rid,
+            "engine": ((recipe["engine"] as? String) ?? "").lowercased(),
+            "port": (recipe["port"] as? NSNumber) ?? 0,
+            "recipe": rid,
+            "exposed": true,
+            "resident": false,
+            "priority": 0,
+            "auto_start": false,
+            "restart_on_crash": false,
+        ]
+        let category = ((recipe["category"] as? String) ?? "chat").lowercased()
+        entry["group"] = (category == "chat") ? "main" : category
+        for key in ["id", "aliases", "title", "summary", "context_window", "max_tokens", "input",
+                    "upstream_model", "thinking", "lane", "exposed", "resident", "priority", "group"] {
+            if let v = override[key] { entry[key] = v }
+        }
+        var warnings: [String] = []
+        var mutexWith: [String] = []
+        let group = ((entry["group"] as? String) ?? "").lowercased()
+        let myId = (entry["id"] as? String) ?? ""
+        if group == "main" {
+            for em in existingModels {
+                guard let eid = em["id"] as? String, eid != myId else { continue }
+                let eg = ((em["group"] as? String) ?? "").lowercased()
+                let eExposed = (em["exposed"] as? Bool) ?? true
+                if eg == "main" && eExposed && !mutexWith.contains(eid) { mutexWith.append(eid) }
+            }
+            if !mutexWith.isEmpty { entry["mutex_with"] = mutexWith }
+            if entry["upstream_model"] == nil {
+                warnings.append("upstream_model 未声明：引擎侧 id；缺了它请求会拿对外名直发引擎（Splash/Strata 404、mlx_vlm 当仓库去下载）")
+            }
+            if entry["context_window"] == nil {
+                warnings.append("context_window 未声明：/v1/models 将不带 context_length，客户端回落 provider 级默认")
+            }
+        }
+        return (entry, mutexWith, warnings)
+    }
+
     private static func modelAdd(_ req: [String: Any]) -> Int32 {
         guard var obj = req["model"] as? [String: Any] else {
             return fail("缺少 model 对象", code: "usage", exit: 2)
@@ -359,10 +408,41 @@ enum AdminAPI {
                 var list = existing
                 list.append(clean)
                 root["recipes"] = list
+                // 一步登记（2026-12-05 契约）：缺省连带写对外 models[] 条目——
+                // model.add 之后 /v1/models、GUI、各 app 选单即见，不再手写条目再重启。
+                // "expose": false 退出；"entry": {...} 补充条目字段。
+                var allWarnings = warnings
+                var entryOut: [String: Any] = ["written": false]
+                if ((req["expose"] as? Bool) ?? true) {
+                    var models = (root["models"] as? [[String: Any]]) ?? []
+                    let rid = (clean["id"] as? String) ?? ""
+                    if models.contains(where: { ($0["recipe"] as? String) == rid }) {
+                        entryOut = ["written": false, "note": "配方 \(rid) 已有模型条目，跳过"]
+                    } else {
+                        let override = (req["entry"] as? [String: Any]) ?? [:]
+                        let derived = deriveModelEntry(recipe: clean, existingModels: models, override: override)
+                        var entry = derived.entry
+                        let mine = (entry["id"] as? String) ?? ""
+                        // 互斥必须双向写：对方的 mutex_with 里也加上新条目 id。
+                        if !derived.mutexWith.isEmpty {
+                            for i in models.indices {
+                                if let oid = models[i]["id"] as? String, derived.mutexWith.contains(oid) {
+                                    var mw = (models[i]["mutex_with"] as? [String]) ?? []
+                                    if !mw.contains(mine) { mw.append(mine); models[i]["mutex_with"] = mw }
+                                }
+                            }
+                        }
+                        models.append(entry)
+                        root["models"] = models
+                        allWarnings += derived.warnings
+                        entryOut = ["written": true, "id": mine, "mutex_with": derived.mutexWith]
+                    }
+                }
                 switch writeRegistry(root) {
                 case .err(let m): return fail(m, code: "io")
                 case .ok:
-                    return emit(["ok": true, "id": clean["id"] ?? "", "warnings": warnings,
+                    return emit(["ok": true, "id": clean["id"] ?? "", "model_entry": entryOut,
+                                 "warnings": allWarnings,
                                  "count": list.count, "path": SupportDir.registry])
                 }
             }
