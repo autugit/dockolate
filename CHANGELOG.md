@@ -9,7 +9,8 @@ All notable changes to Dockolate are documented here. Format follows
 ### Added
 - **`--cli dsh-sync` + 中枢守护自动同步**：registry 的 selectable 目录写进 DSH 的
   cordis patch 层 `providers.local.models` 生成块——标记幂等（同内容不写盘）、
-  **手写显示名原样保留**（新 id 回落 registry title → display_name → id）、
+  **手写显示名原样保留**（只扫目标块区域，兼容源同名 id 不串名；新 id 回落
+  registry title → display_name → id）、
   `provider.dsh_sync.file` 配置才启用、守护进程按 registry mtime 变化自动写
   （DSH 的 HMR 存盘即重放）。⇒ hub 加一个模型，DSH 选单自动长出它，零按键。
 - `ProviderModel.display_name` 进目录解析（registry 字段，显示名回退链用）。

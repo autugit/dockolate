@@ -573,10 +573,15 @@ final class SelfTest {
             "        displayName: Q",
             "        models:",
             "          - id: compat-one",
+            "          - id: old-hand",
+            "            name: 兼容源同名",
         ]
+        let exNames = dshExistingNames(fileLines: fixture, entry: "llm-pi-ai", provider: "local")
+        check("手写名提取只扫目标块（兼容源同名 id 不串）", exNames["old-hand"] == "旧手写名")
         let (spliced, changed1, _) = dshSpliceModels(lines: fixture, entry: "llm-pi-ai", provider: "local", block: yamlN)
         check("首次拼接 = changed", changed1)
-        check("旧手写块整体被换掉", !spliced.contains("old-hand") && !spliced.contains("旧手写名"))
+        check("旧手写块整体被换掉", !spliced.contains(where: { $0.contains("旧手写名") })
+              && spliced.contains(where: { $0.contains("兼容源同名") }))
         check("新块进入 + 标记在场", spliced.contains(where: { $0.contains("- id: new-x") })
               && spliced.contains(where: { $0.contains("DOCKOLATE:BEGIN") }) && spliced.contains(where: { $0.contains("DOCKOLATE:END") }))
         check("兄弟 provider（兼容源）不受影响", spliced.contains("          - id: compat-one") && spliced.contains("      qwen38-local:"))

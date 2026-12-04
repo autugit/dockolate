@@ -435,12 +435,41 @@ func dshModelsYaml(models: [ProviderModel], existingNames: [String: String] = [:
     return out
 }
 
-/// 从目标文件既有条目里抽 id → name（保留手写显示名用）。
-func dshExistingNames(inFile: String) -> [String: String] {
-    guard let text = try? String(contentsOfFile: inFile, encoding: .utf8) else { return [:] }
+/// 定位目标 `models:` 行与其区域终点（其后第一个缩进 ≤8 的非空行，即下一个兄弟 provider）。
+/// 任何一级找不到（条目 / providers / provider / models）⇒ nil。
+func dshLocateModels(lines: [String], entry: String, provider: String) -> (modelsIdx: Int, regionEnd: Int)? {
+    func ind(_ s: String) -> Int { s.prefix(while: { $0 == " " }).count }
+    func content(_ s: String) -> Bool { !s.trimmingCharacters(in: .whitespaces).isEmpty }
+    func findKey(_ lo: Int, _ hi: Int, key: String, at: Int) -> Int? {
+        for i in lo..<hi where content(lines[i]) && ind(lines[i]) == at {
+            let rest = String(lines[i].dropFirst(at))
+            if rest == key + ":" || rest.hasPrefix(key + ": ") { return i }
+        }
+        return nil
+    }
+    guard let entryStart = lines.firstIndex(where: { $0.hasPrefix("- id:") && $0.contains(entry) }) else { return nil }
+    var entryEnd = lines.count
+    for i in (entryStart + 1)..<lines.count { if content(lines[i]), ind(lines[i]) == 0 { entryEnd = i; break } }
+    guard let provIdx = findKey(entryStart + 1, entryEnd, key: "providers", at: 4) else { return nil }
+    var provEnd = entryEnd
+    for i in (provIdx + 1)..<entryEnd { if content(lines[i]), ind(lines[i]) <= 4 { provEnd = i; break } }
+    guard let pubIdx = findKey(provIdx + 1, provEnd, key: provider, at: 6) else { return nil }
+    var pubEnd = provEnd
+    for i in (pubIdx + 1)..<provEnd { if content(lines[i]), ind(lines[i]) <= 6 { pubEnd = i; break } }
+    guard let modelsIdx = findKey(pubIdx + 1, pubEnd, key: "models", at: 8) else { return nil }
+    var regionEnd = pubEnd
+    for i in (modelsIdx + 1)..<pubEnd { if content(lines[i]), ind(lines[i]) <= 8 { regionEnd = i; break } }
+    return (modelsIdx, regionEnd)
+}
+
+/// 从目标 provider 的 models 块里抽 id → name（保留手写显示名用）。
+/// **只扫该块区域**——兼容源（qwen38-local / flashnext-local）里也有同名 id、
+/// 名字是「（兼容源）」，全文扫描会把 local 的手写名串掉（2026-12-05 首跑实测踩中）。
+func dshExistingNames(fileLines: [String], entry: String, provider: String) -> [String: String] {
+    guard let (modelsIdx, regionEnd) = dshLocateModels(lines: fileLines, entry: entry, provider: provider) else { return [:] }
     var out: [String: String] = [:]
     var curId: String? = nil
-    for line in text.components(separatedBy: "\n") {
+    for line in fileLines[(modelsIdx + 1)..<regionEnd] {
         let t = line.trimmingCharacters(in: .whitespaces)
         if t.hasPrefix("- id:") {
             curId = String(t.dropFirst(5)).trimmingCharacters(in: .whitespaces)
@@ -536,13 +565,17 @@ enum HubDshSync {
         guard let raw = catalog.config.dshSyncFile else { return nil }
         let file = (raw as NSString).expandingTildeInPath
         let sel = catalog.selectable
-        let names = dshExistingNames(inFile: file)
-        let block = dshModelsYaml(models: sel, existingNames: names)
         guard let text = try? String(contentsOfFile: file, encoding: .utf8) else {
             return Report(path: file, note: "读不到：\(file)")
         }
+        let fileLines = text.components(separatedBy: "\n")
+        // 手写名从目标块**限定区域**提取（兼容源的同名 id 条目不串名）
+        let names = dshExistingNames(fileLines: fileLines,
+                                     entry: catalog.config.dshSyncEntry,
+                                     provider: catalog.config.dshSyncProvider)
+        let block = dshModelsYaml(models: sel, existingNames: names)
         let (newLines, changed, note) = dshSpliceModels(
-            lines: text.components(separatedBy: "\n"),
+            lines: fileLines,
             entry: catalog.config.dshSyncEntry, provider: catalog.config.dshSyncProvider, block: block)
         guard changed else {
             return Report(path: file, changed: false, models: sel.map { $0.id }, note: note)
