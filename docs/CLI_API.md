@@ -62,9 +62,24 @@ $DOCKOLATE --api '{
 回答：
 
 ```json
-{"ok": true, "id": "my-chat-model", "warnings": [], "count": 7,
- "path": "/Users/…/Library/Application Support/Dockolate/registry.json"}
+{"ok": true, "id": "my-chat-model",
+ "model_entry": {"written": true, "id": "My-Chat-Model-27B", "mutex_with": ["另一个 main 模型"]},
+ "warnings": [], "count": 7, "path": "…/registry.json"}
 ```
+
+**一步登记（1.9.6）**：`model.add` 缺省**连带写对外 `models[]` 条目**——
+配方（启停单元）+ 对外条目（选单可见性）一条命令完成：
+
+| 字段 | 缺省 | 说明 |
+|---|---|---|
+| `expose` | `true` | `false` = 只写配方（旧行为） |
+| `entry` | `{}` | 覆盖/补充条目字段：`id`（对外名）/ `upstream_model`（引擎侧 id）/ `context_window` / `max_tokens` / `input` / `thinking` / `aliases` / `title` / `lane` 等 |
+
+派生条目的口径：category `chat`（或缺省）→ `group: "main"` + 与其它 exposed 的 main 组模型
+**双向互斥**（对方的 `mutex_with` 里也写上新条目）；其余 category → `group = category`
+（aux 车道，不进选单）。缺省 `exposed: true` / `resident: false` / `priority: 0`。
+该配方已有条目 → 跳过并在 `model_entry.note` 说明。缺 `upstream_model` /
+`context_window` → 出警告（引擎侧 id 与上下文窗口，选单读得到才好用）。
 
 字段规则（`model.add` / `model.update` 同一套）：
 

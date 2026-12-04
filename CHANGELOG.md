@@ -4,6 +4,25 @@ All notable changes to Dockolate are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/).
 
+## [1.9.6] — 2026-12-05
+
+### Changed
+- `/v1/models` 缺省只回 **selectable 子集**（main 车道选单模型）：通用客户端（模型发现 /
+  「Fetch available models」）拿到的就是干净选单，aux（ASR / 出图 / 判断器）不再涌进选单。
+  旧全量用 `provider.catalog_scope: "exposed"` 恢复；全量登记（含未 exposed 车道）
+  仍只在 `/v1/hub/status`。
+- 转发面**密钥注入**：hub 用目标端口登记的引擎 key（engines.json `apiKeys` >
+  `DOCKOLATE_KEY_<port>` > `DOCKOLATE_KEY`）覆盖客户端带来的 Authorization——
+  app 侧可以零 key、只填 baseURL；端口未登记 key 时原样透传。探测与转发同源
+  （`engineAuthHeaders`）。
+
+### Added
+- `model.add` **一步登记**：缺省连带写对外 `models[]` 条目（配方 + 条目一条命令完成）。
+  chat 配方自动 group main + 与既有 main 双向互斥；`"expose": false` 退出；
+  `"entry": {...}` 补对外 id / upstream_model / context_window 等字段；缺字段出警告。
+- **GUI 注册表热加载**：5 s mtime 轮询自动刷新策略缓存——注册表改动后不再需要重启
+  app（serve 侧本来就每请求 load，GUI 静态缓存是唯一的 stale 点）。
+
 ## [1.9.5] — 2026-11-29
 
 ### Fixed — prefill 读数被「缓存续写」拖到个位数（用户报 11 tok/s）

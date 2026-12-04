@@ -11,8 +11,8 @@ Hub 是这台机器上**唯一**的本地模型入口：客户端只认一个 pr
 
 | 车道 | 含义 | 出现位置 |
 |---|---|---|
-| `main` | 互斥的大模型（同一时刻只有一个驻留） | 客户端的模型选单（`selectable: true`） |
-| `aux` | 不互斥的小模型 / 专用服务（判断器、ASR、对齐、出图…） | 只在 `/v1/models` 里可发现，`selectable: false` |
+| `main` | 互斥的大模型（同一时刻只有一个驻留） | 客户端的模型选单（`selectable: true`）；`/v1/models` 缺省就只回这一层 |
+| `aux` | 不互斥的小模型 / 专用服务（判断器、ASR、对齐、出图…） | `/v1/hub/status` 全量可发现；`/v1/models` 仅在 `catalog_scope: "exposed"` 时回（`selectable: false`） |
 
 - 请求打到 `main` 模型且它没在跑 ⇒ **切换**：停占用者 → 等端口释放 → 等内存真回来 → 起目标。
   客户端在模型列表里选中它，就是「用这个模型」的决定；切换本身会写日志与事件。
@@ -54,6 +54,15 @@ Hub 是这台机器上**唯一**的本地模型入口：客户端只认一个 pr
 
 `context_length` / `max_tokens` / `input_modalities` 与旧网关同形（客户端不必改）。
 `x_dockolate` 是本层的补充：`selectable` 决定它该不该出现在**选单**里。
+
+**两层契约（1.9.6）**：缺省只回 **selectable 子集**（main 车道）——通用客户端
+（Hermes 的模型发现、DSH 的「Fetch available models」）拿到的就是干净选单；
+`provider.catalog_scope: "exposed"` 恢复旧全量（main + aux 可发现）；
+全量登记（含未 exposed 车道）只在 `/v1/hub/status`。
+
+**密钥注入（1.9.6）**：转发面用目标端口登记的引擎 key（engines.json `apiKeys` >
+`DOCKOLATE_KEY_<port>` > `DOCKOLATE_KEY`）**覆盖**客户端带来的 Authorization；
+未登记 key 的端口原样透传。⇒ app 侧可以零 key、只填 baseURL。探测与转发同源。
 
 ### `POST /v1/chat/completions`（也接受 `/v1/completions`）
 
