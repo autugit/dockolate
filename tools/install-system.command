@@ -22,7 +22,17 @@ APP_DST="/Applications/Dockolate.app"
 HUB_DST="/Applications/DockolateHub.app"
 LABEL_GUI="io.github.autugit.dockolate"
 LABEL_HUB="ai.local.model-hub"
+# 以 root 跑（osascript 管理员对话框 / sudo 整体接管）时，id -u = 0、HOME = /var/root，
+# 都会指错地方——改取控制台登录用户（launchd gui 域的主人）。
 UID_NUM="$(id -u)"
+if [[ "$UID_NUM" == "0" ]]; then
+  CONSOLE_USER="${SUDO_USER:-$(stat -f '%Su' /dev/console 2>/dev/null || true)}"
+  [[ "$CONSOLE_USER" == "root" ]] && CONSOLE_USER=""
+  if [[ -n "$CONSOLE_USER" ]]; then
+    UID_NUM="$(id -u "$CONSOLE_USER")"
+    export HOME="$(eval echo "~$CONSOLE_USER")"
+  fi
+fi
 
 die() { echo "❌ $*"; echo; read -r -p "按回车关闭…" _ || true; exit 1; }
 
@@ -133,4 +143,4 @@ echo "✅ 装好了：$APP_DST（root:wheel，只读）"
 echo "   管理 API：$APP_DST/Contents/MacOS/Dockolate --api '{\"op\":\"help\"}'"
 echo "   以后升级：./build.sh && bash tools/install-system.command"
 echo
-read -r -p "按回车关闭…" _ || true
+[[ -t 0 ]] && read -r -p "按回车关闭…" _ || true
