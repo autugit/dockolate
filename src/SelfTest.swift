@@ -472,15 +472,44 @@ final class SelfTest {
 
         let modelsPayload = cat.modelsPayload { $0.id == "big-a" }
         let rows = (modelsPayload["data"] as? [[String: Any]]) ?? []
-        eqS("对外目录不含 exposed=false 的隐藏模型", rows.count == 3 ? "3" : "\(rows.count)", "3")
+        eqS("缺省菜单口径：/v1/models 只含 selectable 子集（aux 不涌进选单）",
+            rows.map { ($0["id"] as? String) ?? "" }.sorted().joined(separator: ","), "big-a,big-b")
         let rowA = rows.first { ($0["id"] as? String) == "big-a" }
         let xA = rowA?["x_dockolate"] as? [String: Any]
         check("main 模型标 selectable + 运行态", (xA?["selectable"] as? Bool) == true
               && (xA?["running"] as? Bool) == true && (xA?["lane"] as? String) == "main")
-        let rowAsr = rows.first { ($0["id"] as? String) == "asr.x" }
+
+        let fullPayload = cat.modelsPayload(scope: "exposed") { $0.id == "big-a" }
+        let fullRows = (fullPayload["data"] as? [[String: Any]]) ?? []
+        eqS("scope=exposed：旧全量（aux 可发现，exposed=false 仍不进）",
+            fullRows.count == 3 ? "3" : "\(fullRows.count)", "3")
+        let rowAsr = fullRows.first { ($0["id"] as? String) == "asr.x" }
         let xAsr = rowAsr?["x_dockolate"] as? [String: Any]
         check("aux 模型可发现但不可选（隐式后台调用）",
               (xAsr?["selectable"] as? Bool) == false && (xAsr?["lane"] as? String) == "aux")
+
+        var rootScope = root
+        var provScope = (rootScope["provider"] as? [String: Any]) ?? [:]
+        provScope["catalog_scope"] = "exposed"
+        rootScope["provider"] = provScope
+        let catScope = ProviderCatalog.parse(root: rootScope)
+        eqS("provider.catalog_scope 被解析（exposed）", catScope.config.catalogScope, "exposed")
+        eqS("catalog_scope 缺省 selectable", cat.config.catalogScope, "selectable")
+
+        // 密钥注入：三源优先级（engines.json apiKeys > DOCKOLATE_KEY_<port> > DOCKOLATE_KEY）
+        check("没登记 key → 空头（客户端头透传）",
+              engineAuthHeaders(port: 7, apiKeys: [:], env: [:]).isEmpty)
+        eqS("apiKeys 压过 env",
+            engineAuthHeaders(port: 9, apiKeys: [9: "k-file"],
+                              env: ["DOCKOLATE_KEY_9": "k-port", "DOCKOLATE_KEY": "k-global"])["Authorization"] ?? "-",
+            "Bearer k-file")
+        eqS("env 端口级次之",
+            engineAuthHeaders(port: 9, apiKeys: [:],
+                              env: ["DOCKOLATE_KEY_9": "k-port", "DOCKOLATE_KEY": "k-global"])["Authorization"] ?? "-",
+            "Bearer k-port")
+        eqS("env 全局兜底",
+            engineAuthHeaders(port: 8, apiKeys: [:], env: ["DOCKOLATE_KEY": "k-global"])["Authorization"] ?? "-",
+            "Bearer k-global")
 
         let runningA = [ProviderRunningModel(id: "big-a", port: 18000)]
         let swapPlan = cat.swapPlan(target: cat.model(id: "big-b")!, running: runningA)

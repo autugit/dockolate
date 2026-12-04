@@ -26,6 +26,11 @@ enum HubJSON {
         var req = URLRequest(url: url)
         req.httpMethod = method
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        // 密钥注入：与 HubUpstreamRelay 同源——hub 登记的 key 覆盖客户端头，未登记透传。
+        for (k, v) in engineAuthHeaders(port: port, apiKeys: EngineKeys.load(),
+                                        env: ProcessInfo.processInfo.environment) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
         if let body {
             req.httpBody = body
             if req.value(forHTTPHeaderField: "Content-Type") == nil {

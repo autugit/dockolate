@@ -283,6 +283,11 @@ final class HubUpstreamRelay: NSObject, URLSessionDataDelegate {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        // 密钥注入：hub 登记的引擎 key 覆盖客户端带来的（app 可零 key）；端口未登记 key 则原样透传。
+        for (k, v) in engineAuthHeaders(port: port, apiKeys: EngineKeys.load(),
+                                        env: ProcessInfo.processInfo.environment) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
         req.httpBody = body
         HubUpstreamRelay.activeLock.lock()
         HubUpstreamRelay.active[ObjectIdentifier(self)] = self
@@ -808,7 +813,7 @@ enum HubProviderRouter {
 
         case ("GET", "/v1/models"), ("GET", "/models"):
             let catalog = ProviderCatalog.load()
-            res.json(200, catalog.modelsPayload { m in runtime.isReady(m) })
+            res.json(200, catalog.modelsPayload(scope: catalog.config.catalogScope) { m in runtime.isReady(m) })
 
         case ("GET", "/v1/hub/status"):
             let catalog = ProviderCatalog.load()
@@ -1207,7 +1212,7 @@ enum HubProviderCLI {
     /// `--provider-models`：打印 /v1/models 会给出的那份目录（不探测端口）
     static func printModels() -> Int32 {
         let catalog = ProviderCatalog.load()
-        let payload = catalog.modelsPayload { _ in false }
+        let payload = catalog.modelsPayload(scope: catalog.config.catalogScope) { _ in false }
         let data = (try? JSONSerialization.data(withJSONObject: payload,
                                                 options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]))
             ?? Data("{}".utf8)

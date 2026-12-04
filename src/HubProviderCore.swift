@@ -88,6 +88,8 @@ struct ProviderConfig {
     var swapOnSelect: Bool = true
     var swapDrainSeconds: Double = 25
     var auxLazyStart: Bool = true
+    /// `/v1/models` 的菜单口径：`selectable`（缺省，只给 main 车道选单子集）| `exposed`（旧全量，main+aux）
+    var catalogScope: String = "selectable"
 }
 
 struct ProviderCatalog {
@@ -126,6 +128,7 @@ struct ProviderCatalog {
             if let v = p["swap_on_select"] as? Bool { cat.config.swapOnSelect = v }
             if let v = (p["swap_drain_seconds"] as? NSNumber)?.doubleValue { cat.config.swapDrainSeconds = v }
             if let v = p["aux_lazy_start"] as? Bool { cat.config.auxLazyStart = v }
+            if let v = p["catalog_scope"] as? String, !v.isEmpty { cat.config.catalogScope = v.lowercased() }
         }
         for raw in (root["models"] as? [[String: Any]]) ?? [] {
             guard let id = raw["id"] as? String, !id.isEmpty else { continue }
@@ -315,10 +318,15 @@ extension ProviderCatalog {
 
 extension ProviderCatalog {
     /// 对外目录。`isRunning` 由调用方注入（真实探测 / 自检里给合成值）。
-    /// 只有 `exposed` 的模型出现；`selectable` 区分「能进选单」与「只供后台调用」。
-    func modelsPayload(isRunning: (ProviderModel) -> Bool) -> [String: Any] {
+    ///
+    /// 两层契约（2026-12-05）：缺省只返回 **selectable 子集**（main 车道、exposed）——
+    /// 通用客户端（Hermes 的模型发现、DSH 的「Fetch available models」）拿到的就是干净的选单；
+    /// `scope: "exposed"` 恢复旧全量（main + aux 可发现）；
+    /// 全量登记（含未 exposed 车道）只在 `/v1/hub/status`。
+    func modelsPayload(scope: String? = nil, isRunning: (ProviderModel) -> Bool) -> [String: Any] {
+        let s = (scope ?? "selectable").lowercased()
         var data: [[String: Any]] = []
-        for m in models where m.exposed {
+        for m in models where (s == "exposed" ? m.exposed : m.selectable) {
             var entry: [String: Any] = [
                 "id": m.id,
                 "object": "model",
@@ -352,4 +360,17 @@ extension ProviderCatalog {
         }
         return ["object": "list", "data": data]
     }
+}
+
+// MARK: - 密钥注入（转发面）
+
+/// 引擎鉴权头，三源优先级：engines.json `apiKeys[port]` > env `DOCKOLATE_KEY_<port>` > env `DOCKOLATE_KEY`。
+/// 探测（EngineProbe）与转发注入（HubUpstreamRelay / HubJSON.call）同源。
+/// 转发面用它**覆盖**客户端带来的 Authorization——app 侧可以零 key、只填 baseURL；
+/// 端口没登记 key 时返回空字典，客户端头原样透传。
+func engineAuthHeaders(port: Int, apiKeys: [Int: String], env: [String: String]) -> [String: String] {
+    if let k = apiKeys[port], !k.isEmpty { return ["Authorization": "Bearer \(k)"] }
+    if let k = env["DOCKOLATE_KEY_\(port)"], !k.isEmpty { return ["Authorization": "Bearer \(k)"] }
+    if let k = env["DOCKOLATE_KEY"], !k.isEmpty { return ["Authorization": "Bearer \(k)"] }
+    return [:]
 }

@@ -230,6 +230,21 @@ struct ModelProc {
     var modelDirs: [String] = []   // argv 里声明的权重目录（清单层扫描根）
 }
 
+/// engines.json `apiKeys` 读取器——转发面（HubUpstreamRelay / HubJSON.call）用；
+/// EngineWatcher 自带缓存副本，两者语义同源（同一文件、同一优先级）。
+enum EngineKeys {
+    static func load(path: String = SupportDir.engines) -> [Int: String] {
+        guard let d = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let keys = obj["apiKeys"] as? [String: String] else { return [:] }
+        var out: [Int: String] = [:]
+        for (k, v) in keys where !v.isEmpty {
+            if let p = Int(k) { out[p] = v }
+        }
+        return out
+    }
+}
+
 final class EngineWatcher {
     /// 端口 → 引擎名的**兜底表**：只在进程认不出来（classify 失败）时用来给个名字。
     /// 只收各家**官方默认端口**；自定义端口不用管 —— 进程实际监听的端口本来就会被扫到并探测。
@@ -290,13 +305,9 @@ final class EngineWatcher {
         }
     }
 
-    /// 鉴权头：配置里的 key > 环境变量 DOCKOLATE_KEY_<端口> > DOCKOLATE_KEY
+    /// 鉴权头：配置里的 key > 环境变量 DOCKOLATE_KEY_<端口> > DOCKOLATE_KEY（与转发注入同源，见 engineAuthHeaders）。
     private func authHeaders(_ port: Int) -> [String: String] {
-        if let k = apiKeys[port], !k.isEmpty { return ["Authorization": "Bearer \(k)"] }
-        let env = ProcessInfo.processInfo.environment
-        if let k = env["DOCKOLATE_KEY_\(port)"], !k.isEmpty { return ["Authorization": "Bearer \(k)"] }
-        if let k = env["DOCKOLATE_KEY"], !k.isEmpty { return ["Authorization": "Bearer \(k)"] }
-        return [:]
+        engineAuthHeaders(port: port, apiKeys: apiKeys, env: ProcessInfo.processInfo.environment)
     }
 
     // ---------- 一、进程识别 ----------
