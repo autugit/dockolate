@@ -16,6 +16,7 @@
 //   Dockolate --cli video --prompt "…" [--size 640x384] [--frames 40] [--steps 6] [--json]
 //   Dockolate --cli ensure  --model M      （本地判定，不经 HTTP）
 //   Dockolate --cli release --model M
+//   Dockolate --cli dsh-sync [--json]     registry → DSH cordis.patch.yml 生成块（只在有改动时写盘）
 
 import Foundation
 
@@ -52,6 +53,7 @@ enum HubCLI {
         case "release":
             guard let m = opt("model") else { print("release 需要 --model"); return 2 }
             return HubEnsure.release(target: m, asJSON: asJSON)
+        case "dsh-sync": return dshSync(catalog: catalog, asJSON: asJSON)
         case "help", "-h", "--help":
             print(usage)
             return 0
@@ -73,9 +75,35 @@ enum HubCLI {
       --cli video   --prompt "…" [--size WxH] [--frames N] [--steps N] [--model M] [--json]
       --cli ensure  --model M                    本地判定：现在能不能用（会按需切换）
       --cli release --model M                    卸载并等内存回收
+      --cli dsh-sync [--json]                    registry → DSH cordis.patch.yml 生成块（幂等）
 
     通用：--port=<端口> 覆盖 registry.provider.port。退出码：0 成功 / 2 用法 / 3 hub 不可达 / 4 被占用。
     """
+
+    /// `--cli dsh-sync`：registry → DSH cordis.patch.yml 生成块（只在有改动时写盘，幂等）。
+    private static func dshSync(catalog: ProviderCatalog, asJSON: Bool) -> Int32 {
+        guard let rep = HubDshSync.sync(catalog: catalog) else {
+            print("registry 没配 provider.dsh_sync.file —— DSH 同步未启用")
+            return 2
+        }
+        if asJSON {
+            let obj: [String: Any] = ["path": rep.path, "changed": rep.changed,
+                                      "models": rep.models, "note": rep.note]
+            if let d = try? JSONSerialization.data(withJSONObject: obj,
+                                                   options: [.prettyPrinted, .withoutEscapingSlashes]) {
+                print(String(decoding: d, as: UTF8.self))
+            }
+            return 0
+        }
+        if rep.changed {
+            print("✓ 已写 \(rep.path) —— \(rep.models.count) 个模型：\(rep.models.joined(separator: ", "))（\(rep.note)）")
+        } else if rep.models.isEmpty && !rep.note.isEmpty {
+            print("· \(rep.path) 未写：\(rep.note)")
+        } else {
+            print("= \(rep.path) 已是最新（\(rep.models.count) 个模型）")
+        }
+        return 0
+    }
 
     // ---------- 基础 ----------
 

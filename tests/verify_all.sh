@@ -69,6 +69,14 @@ sys.exit(0 if d.get('rows')==[] and d.get('scanned_roots')==[] else 1)
 " "$TMP/inv.json" 2>/dev/null; then
   echo "  ✓ 空机器上清单为空、扫描根为空（不报错、不编造）"
   record "干净环境：空清单" 0 "rows=[] roots=[]"
+elif python3 -c "
+import json,sys
+d=json.load(open(sys.argv[1]))
+rows=d.get('rows') or []
+sys.exit(0 if rows and d.get('scanned_roots')==[] and all('pid' in (r.get('detail') or '') for r in rows) else 1)
+" "$TMP/inv.json" 2>/dev/null; then
+  echo "  ⏭ 清单非空但每行都来自驻留引擎的进程扫描——不是空机器，跳过空清单断言"
+  record "干净环境：空清单" 0 "skip:engine-resident"
 else
   echo "  ✗ 空机器上清单不是空的（或输出不合法）"
   record "干净环境：空清单" 1 "$(head -c 160 "$TMP/inv.json" | tr '\n' ' ')"

@@ -536,6 +536,59 @@ final class SelfTest {
         check("override 补齐两字段后不再警告",
               !d3.warnings.contains { $0.contains("upstream_model") } && !d3.warnings.contains { $0.contains("context_window") })
 
+        // DSH 生成块：渲染 + 拼接（cordis.patch.yml providers.local.models）
+        let names = ["big-a": "手写显示名"]
+        let yamlA = dshModelsYaml(models: [cat.model(id: "big-a")!], existingNames: names)
+        check("条目 dash 在 10 空格 + id", yamlA.contains("          - id: big-a"))
+        check("手写显示名保留", yamlA.contains("            name: 手写显示名"))
+        var mNew = ProviderModel(id: "new-x")
+        mNew.title = "Title"
+        mNew.input = ["text", "image"]
+        mNew.contextWindow = 123
+        mNew.maxTokens = 45
+        mNew.thinkingMap = ["off": nil, "low": "low", "medium": "medium", "high": "xhigh"]
+        let yamlN = dshModelsYaml(models: [mNew])
+        check("新 id 无手写名 ⇒ 回落 title", yamlN.contains("            name: Title"))
+        check("contextWindow / maxTokens 渲染", yamlN.contains("            contextWindow: 123") && yamlN.contains("            maxTokens: 45"))
+        check("input 两模态都渲染", yamlN.contains("              - text") && yamlN.contains("              - image"))
+        check("reasoningEfforts: off → null", yamlN.contains("              off: null"))
+        check("reasoningEfforts: high → xhigh（map 驱动）", yamlN.contains("              high: xhigh"))
+        check("compat 模板渲染", yamlN.contains("                  $var: thinking.effort"))
+
+        let fixture = [
+            "- id: ui-settings-general",
+            "  name: \"general\"",
+            "- id: llm-pi-ai",
+            "  name: \"pi-ai\"",
+            "  config:",
+            "    providers:",
+            "      local:",
+            "        displayName: L",
+            "        retryPolicy:",
+            "          mode: normal",
+            "        models:",
+            "          - id: old-hand",
+            "            name: 旧手写名",
+            "      qwen38-local:",
+            "        displayName: Q",
+            "        models:",
+            "          - id: compat-one",
+        ]
+        let (spliced, changed1, _) = dshSpliceModels(lines: fixture, entry: "llm-pi-ai", provider: "local", block: yamlN)
+        check("首次拼接 = changed", changed1)
+        check("旧手写块整体被换掉", !spliced.contains("old-hand") && !spliced.contains("旧手写名"))
+        check("新块进入 + 标记在场", spliced.contains(where: { $0.contains("- id: new-x") })
+              && spliced.contains(where: { $0.contains("DOCKOLATE:BEGIN") }) && spliced.contains(where: { $0.contains("DOCKOLATE:END") }))
+        check("兄弟 provider（兼容源）不受影响", spliced.contains("          - id: compat-one") && spliced.contains("      qwen38-local:"))
+        check("provider 块其它字段不动（displayName/retryPolicy）", spliced.contains("        displayName: L") && spliced.contains("          mode: normal"))
+        let (_, changed2, _) = dshSpliceModels(lines: spliced, entry: "llm-pi-ai", provider: "local", block: yamlN)
+        check("二次拼接同内容 = 幂等（changed=false）", !changed2)
+        var mOther = ProviderModel(id: "other-y")
+        let (spliced3, changed3, _) = dshSpliceModels(lines: spliced, entry: "llm-pi-ai", provider: "local", block: dshModelsYaml(models: [mOther]))
+        check("内容变 ⇒ 标记内替换", changed3 && spliced3.contains(where: { $0.contains("- id: other-y") })
+              && !spliced3.contains(where: { $0.contains("- id: new-x") }))
+        check("找不到条目 ⇒ note 不崩", dshSpliceModels(lines: fixture, entry: "nope", provider: "local", block: yamlN).2.contains("找不到条目"))
+
         let runningA = [ProviderRunningModel(id: "big-a", port: 18000)]
         let swapPlan = cat.swapPlan(target: cat.model(id: "big-b")!, running: runningA)
         eqS("互换：在跑的互斥模型成为 blocker",

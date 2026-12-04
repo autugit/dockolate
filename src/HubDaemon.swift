@@ -64,6 +64,7 @@ final class HubDaemon {
         Thread.sleep(forTimeInterval: 2.0)      // 首次采样差：CPU 活动要两次才有得比
 
         var lastError: String? = nil
+        var lastRegistryMtime: Date? = nil   // DSH 生成块：registry 一变就同步
         while true {
             // 长驻死循环里 Foundation 的临时对象不会自己释放：每轮包一层 autoreleasepool
             autoreleasepool {
@@ -83,6 +84,14 @@ final class HubDaemon {
                     "error": lastError ?? "",
                 ])
             }
+            }
+            // DSH 生成块：registry mtime 变 ⇒ 同步到 cordis.patch.yml（只在有改动时写盘；DSH HMR 存盘即生效）
+            let regMtime = (try? FileManager.default.attributesOfItem(atPath: SupportDir.registry))?[.modificationDate] as? Date
+            if let m = regMtime, m != lastRegistryMtime {
+                lastRegistryMtime = m
+                if let rep = HubDshSync.sync(catalog: ProviderCatalog.load()), rep.changed {
+                    HubProviderLog.write("dsh-sync：已写 \(rep.path)（\(rep.models.count) 个模型）")
+                }
             }
             seq += 1
             Thread.sleep(forTimeInterval: interval)
