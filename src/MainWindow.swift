@@ -184,7 +184,17 @@ final class RuntimeRowView: NSView {
                 let pf = m.windowPrefillTokS
                 let dc = m.windowDecodeTokS
                 bits.append("prefill " + (pf.map { String(format: "%.0f tok/s", $0) } ?? "—"))
-                bits.append("decode " + (dc.map { String(format: "%.1f tok/s", $0) } ?? "—"))
+                // decode 两个数并列（DESIGN §3.35 · 2026-12-07 补段）：
+                //   瞬时 = 最近 3 秒实际生成的 token/秒（引擎逐 token 计数，live.decode_tok_s）；
+                //   5min = 近 5 分钟已完成请求的窗口均值。
+                // 不加切换开关（「不做两档切换」仍成立）；瞬时为 0 只显示窗口值，不显示「0 tok/s」。
+                if let lv = m.liveDecodeTokS, lv > 0 {
+                    var dec = String(format: "decode %.1f tok/s", lv)
+                    if let dc { dec += " · 5min " + String(format: "%.1f tok/s", dc) }
+                    bits.append(dec)
+                } else {
+                    bits.append("decode " + (dc.map { String(format: "%.1f tok/s", $0) } ?? "—"))
+                }
                 // 标签是窗口，后面这几个数也必须同口径（否则「近 5 分钟 · 15 请求」会把自加载累计
                 // 当成窗口量读，实测窗口内是 12 次、累计是 15 次）。累计量留在 tooltip。
                 if m.windowRequests > 0 { bits.append("\(m.windowRequests) 次请求") }
@@ -256,6 +266,10 @@ final class RuntimeRowView: NSView {
 /// 「近 5 分钟」「映射多少 GB」这类口径提示）。
 private func runtimeMetricTooltip(_ m: RuntimeMetric) -> String {
     var lines = ["prefill / decode / 请求 / token：近 5 分钟内的请求；窗口里没有请求时取最近 3 次。"]
+    if let lv = m.liveDecodeTokS, lv > 0 {
+        lines.append(String(format: "decode 前一个数（%.1f tok/s）是瞬时值：最近 3 秒实际生成的 token"
+                       + "（引擎逐 token 计数）；「· 5min」是近 5 分钟已完成请求的均值。", lv))
+    }
     if !m.prefillLabel.isEmpty { lines.append("prefill 这条读数的来源：\(m.prefillLabel)。") }
     lines.append("prefill 只统计真正读了新输入的请求：前缀缓存命中占绝大多数的请求，prompt 阶段几乎全是"
                  + "缓存开销，算进去会出现十几 tok/s 的假数（分子只数新增 token，分母却含全部开销）。")
@@ -1892,6 +1906,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         metricsByKey = [
             "12345|Some-Chat-Model-27B": RuntimeMetric(uptime: 8123, prefillTokS: 1684, decodeTokS: 53.2,
                                                       windowPrefillTokS: 2016, windowDecodeTokS: 71.4,
+                                                      liveDecodeTokS: 118.3,
                                                       windowLabel: "近 5 分钟", windowRequests: 9,
                                                       requests: 42, tokensIn: 184_320, tokensOut: 92_114,
                                                       ttftAvgS: 0.42, source: "引擎 /metrics（近 5 分钟 · prefill 用 prompt_read）",

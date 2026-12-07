@@ -285,6 +285,41 @@ final class SelfTest {
             check("单条缓存续写能解析", false)
         }
 
+        // 瞬时解码速度（DESIGN §3.35 · 2026-12-07 补段 · 卡 t_0e03a680）：
+        // live.decode_tok_s = 最近 3 秒实际生成的 token/秒（引擎逐 token 计数）。
+        // 0.0 也如实进字段（界面据此只显示窗口值）；字段缺失 ⇒ nil（旧引擎 / hook 降级）。
+        print("== 瞬时解码速度：live.decode_tok_s ==")
+        let liveJSON: [String: Any] = [
+            "since": nowTs - 600,
+            "totals": ["requests": 1, "prompt_tokens": 100, "output_tokens": 50],
+            "requests": [
+                ["time": nowTs - 10, "prompt_read": 100, "prompt_ms": 200,
+                 "output_tokens": 50, "decode_ms": 1000],
+            ],
+            "live": ["prefill_tok_s_mean": 500.0, "decode_tok_s": 118.3],
+        ]
+        if let m = JSONMetrics.parse(liveJSON) {
+            eq("瞬时 decode = live.decode_tok_s", m.liveDecodeTokS ?? -1, 118.3, tol: 1e-6)
+            eq("窗口 decode 仍按 requests[]（不被瞬时值污染）", m.windowDecodeTokS ?? 0, 50.0, tol: 0.01)
+        } else {
+            check("带 live 块的 JSON 能解析", false)
+        }
+        let liveZeroJSON: [String: Any] = [
+            "since": nowTs - 600,
+            "totals": ["requests": 1, "prompt_tokens": 100, "output_tokens": 50],
+            "requests": [
+                ["time": nowTs - 10, "prompt_read": 100, "prompt_ms": 200,
+                 "output_tokens": 50, "decode_ms": 1000],
+            ],
+            "live": ["prefill_tok_s_mean": 500.0, "decode_tok_s": 0.0],
+        ]
+        if let m = JSONMetrics.parse(liveZeroJSON) {
+            eq("瞬时 0 如实进字段（界面只显示窗口值）", m.liveDecodeTokS ?? -1, 0.0, tol: 1e-6)
+        } else {
+            check("瞬时 0 的 JSON 能解析", false)
+        }
+        check("没有 live 块 ⇒ 瞬时为 nil（不编数）", JSONMetrics.parse(json)?.liveDecodeTokS == nil)
+
         print("== 目录归组与对账 ==")
         // 真实形态：主权重在 `<模型目录>/transformer`，部件在同级 vae / text_encoder 下
         var mainID = ModelIdentity()

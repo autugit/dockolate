@@ -1110,7 +1110,14 @@ if CommandLine.arguments.contains("--mgmt-list")
                 } else {
                     let pf = m.windowPrefillTokS.map { String(format: "%.0f", $0) } ?? "—"
                     let dc = m.windowDecodeTokS.map { String(format: "%.1f", $0) } ?? "—"
-                    print("      ↳ 运行 \(up) · prefill \(pf) tok/s · decode \(dc) tok/s · \(m.windowRequests) 请求 · 输入/\(m.windowTokensIn) 输出/\(m.windowTokensOut) · \(m.source)")
+                    // decode 两个数并列（DESIGN §3.35 · 2026-12-07）：瞬时 + 5min；
+                    // 瞬时为 0 只显示窗口值（与界面运行时行同一口径）。
+                    var dec = "decode \(dc) tok/s"
+                    if let lv = m.liveDecodeTokS, lv > 0 {
+                        dec = String(format: "decode %.1f tok/s", lv)
+                            + (m.windowDecodeTokS.map { " · 5min " + String(format: "%.1f tok/s", $0) } ?? "")
+                    }
+                    print("      ↳ 运行 \(up) · prefill \(pf) tok/s · \(dec) · \(m.windowRequests) 请求 · 输入/\(m.windowTokensIn) 输出/\(m.windowTokensOut) · \(m.source)")
                 }
             }
         }

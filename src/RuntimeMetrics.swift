@@ -50,6 +50,10 @@ struct RuntimeMetric {
     /// 累计值（上面的 prefillTokS / decodeTokS）改成只作 tooltip / 详情的对照，不再当主值。
     var windowPrefillTokS: Double? = nil
     var windowDecodeTokS: Double? = nil
+    /// 瞬时解码速度（DESIGN.md §3.35 · 2026-12-07 补段）：最近 3 秒实际生成的 token/秒，
+    /// 来自引擎 /metrics 的 `live.decode_tok_s`（包装层逐 token 计数）。
+    /// nil 或 0 = 最近 3 秒没有生成（界面只显示窗口值，不显示「0 tok/s」）。
+    var liveDecodeTokS: Double? = nil
     var windowLabel: String = ""          // "近 5 分钟" / "最近 3 次"；空串 = 窗口与回落都没有可用记录
     /// prefill 这一项自己的来源（它比另外几项多一道样本门槛，见 `PrefillSample`）：
     /// "近 5 分钟" / "最近 N 次有新增输入" / "当前请求" / "自本次加载"；空串 = 没有 prefill 读数。
@@ -494,13 +498,20 @@ enum JSONMetrics {
                 out.prefillLabel = prefillBasis
             }
         }
-        if let live = obj["live"] as? [String: Any],
-           let mean = (live["prefill_tok_s_mean"] as? NSNumber)?.doubleValue, mean > 0,
-           out.windowPrefillTokS == nil {
-            // 引擎只在请求进行中给这个值：只用来补「刚起、窗口里还没有完整记录」的那一小段。
-            out.windowPrefillTokS = mean
-            out.prefillLabel = "当前请求"
-            if out.windowLabel.isEmpty { out.windowLabel = "当前请求" }
+        if let live = obj["live"] as? [String: Any] {
+            // 瞬时解码速度（DESIGN §3.35 · 2026-12-07）：最近 3 秒实际生成的 token/秒。
+            // 引擎侧逐 token 计数（包装层包裹 _bump_emit_stat）；0.0 = 最近 3 秒无生成
+            // （界面只显示窗口值）。字段缺失（旧引擎 / hook 降级）⇒ 保持 nil。
+            if let dv = (live["decode_tok_s"] as? NSNumber)?.doubleValue, dv >= 0 {
+                out.liveDecodeTokS = dv
+            }
+            if let mean = (live["prefill_tok_s_mean"] as? NSNumber)?.doubleValue, mean > 0,
+               out.windowPrefillTokS == nil {
+                // 引擎只在请求进行中给这个值：只用来补「刚起、窗口里还没有完整记录」的那一小段。
+                out.windowPrefillTokS = mean
+                out.prefillLabel = "当前请求"
+                if out.windowLabel.isEmpty { out.windowLabel = "当前请求" }
+            }
         }
         out.source = "引擎 /metrics（\(out.windowLabel.isEmpty ? "无近期记录" : out.windowLabel) · prefill 用 prompt_read）"
         return out
@@ -583,6 +594,9 @@ final class MetricsStore {
             // 窗口口径（DESIGN.md §3.35）：主显示用这两个，累计值只作对照。
             out.windowPrefillTokS = j.windowPrefillTokS
             out.windowDecodeTokS = j.windowDecodeTokS
+            // 瞬时解码速度（DESIGN §3.35 · 2026-12-07）：这里必须一起拷——
+            // 只改 parse 不改汇总层 ⇒ 界面与 --mgmt-list 同时显示「—」（历史坑）。
+            out.liveDecodeTokS = j.liveDecodeTokS
             out.windowLabel = j.windowLabel
             out.windowRequests = j.windowRequests
             out.windowTokensIn = j.windowTokensIn
