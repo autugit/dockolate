@@ -38,8 +38,14 @@ cat > "$AGENT" <<PLIST
     <string>$LABEL</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$DST_APP/Contents/MacOS/$APP_NAME</string>
+        <string>/usr/bin/open</string>
+        <string>-W</string>
+        <string>-a</string>
+        <string>$DST_APP</string>
     </array>
+    <!-- 必须经 LaunchServices（open -W）拉起：直接 exec 二进制时 Dock 只认钉住那条
+         静态 icns，运行实例画的 applicationIconImage 不出现在 Dock 上（2026-11-19 实测）。
+         -W 让 open 阻塞到 app 退出，KeepAlive 才有对象可守。 -->
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

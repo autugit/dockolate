@@ -89,6 +89,50 @@ if [ -f "$HUB_PLIST" ] && ! launchctl print "$HUB_LABEL" >/dev/null 2>&1; then
   fi
 fi
 
+# Dockolate 的 LaunchAgent 必须经 LaunchServices（open -W）拉起。
+# 为什么：直接 exec 二进制时，Dock 不把该进程认作一个运行中的 app 实例，只显示钉住那条
+# 静态 icns ⇒ 表现成「Dock 图标不动态了」（2026-11-19 实测：sample 里 animate/makeDockIcon
+# 一直在跑，Dock 上却只有静态图标；改用 open 启动后运行实例那块才有四格水位）。
+# 这里重写一份（可重入）：只在内容不是 open -W 版本时才替换，并重启 agent。
+DOC_LABEL="io.github.autugit.dockolate"
+DOC_PLIST="$OWNER_HOME/Library/LaunchAgents/$DOC_LABEL.plist"
+if ! grep -q "/usr/bin/open" "$DOC_PLIST" 2>/dev/null; then
+  echo "· 重写 Dockolate LaunchAgent（改为经 LaunchServices 启动）"
+  mkdir -p "$OWNER_HOME/Library/LaunchAgents"
+  [ -f "$DOC_PLIST" ] && cp "$DOC_PLIST" "$DOC_PLIST.bak.$STAMP"
+  cat > "$DOC_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$DOC_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/open</string>
+        <string>-W</string>
+        <string>-a</string>
+        <string>/Applications/Dockolate.app</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key>
+    <dict><key>SuccessfulExit</key><false/></dict>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>LimitLoadToSessionType</key><string>Aqua</string>
+    <key>StandardOutPath</key><string>$OWNER_HOME/Library/Logs/Dockolate.out.log</string>
+    <key>StandardErrorPath</key><string>$OWNER_HOME/Library/Logs/Dockolate.err.log</string>
+</dict>
+</plist>
+PLIST
+  chown "$OWNER" "$DOC_PLIST" 2>/dev/null || true
+  launchctl bootout "gui/$TARGET_UID/$DOC_LABEL" 2>/dev/null || true
+  sleep 1
+  if launchctl bootstrap "gui/$TARGET_UID" "$DOC_PLIST" 2>/dev/null; then
+    echo "✓ Dockolate 已按 open -W 重新加载"
+  else
+    echo "⚠ Dockolate bootstrap 失败，请手动：launchctl bootstrap gui/$TARGET_UID \"$DOC_PLIST\""
+  fi
+fi
+
 echo
 echo "版本核对（应与仓内 build/ 一致）："
 for A in Dockolate DockolateHub; do
