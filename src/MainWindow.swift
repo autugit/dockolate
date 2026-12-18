@@ -178,28 +178,16 @@ final class RuntimeRowView: NSView {
                 // 生图 / 视频：轮次 · 每轮耗时 · 当前这轮的已用时间
                 bits.append(contentsOf: mediaSummaryLine(md))
             } else {
-                // 速度读窗口口径（DESIGN.md §3.35）：主值 = 近 5 分钟，空窗回落最近 3 次；
-                // 口径提示不上这一行（2026-11-29 用户令：「近 5 分钟」「映射多少 G」不需要显示在运行时部分），
-                // 改挂在 tooltip 与展开区的「数据来源」里。
-                let pf = m.windowPrefillTokS
-                let dc = m.windowDecodeTokS
+                // 2026-12-18 用户令（DESIGN §3.35 补段）：预填 / 解码显示**瞬时**速度，
+                // 请求数 / 输入 / 输出显示**自本次加载累计**（用户报「一直偏小，好像不是累计数字」）。
+                // 口径提示不上这一行（2026-11-29 用户令），挂 tooltip 与展开区。
+                let pf = m.displayPrefillTokS
+                let dc = m.displayDecodeTokS
                 bits.append("prefill " + (pf.map { String(format: "%.0f tok/s", $0) } ?? "—"))
-                // decode 两个数并列（DESIGN §3.35 · 2026-12-07 补段）：
-                //   瞬时 = 最近 3 秒实际生成的 token/秒（引擎逐 token 计数，live.decode_tok_s）；
-                //   5min = 近 5 分钟已完成请求的窗口均值。
-                // 不加切换开关（「不做两档切换」仍成立）；瞬时为 0 只显示窗口值，不显示「0 tok/s」。
-                if let lv = m.liveDecodeTokS, lv > 0 {
-                    var dec = String(format: "decode %.1f tok/s", lv)
-                    if let dc { dec += " · 5min " + String(format: "%.1f tok/s", dc) }
-                    bits.append(dec)
-                } else {
-                    bits.append("decode " + (dc.map { String(format: "%.1f tok/s", $0) } ?? "—"))
-                }
-                // 标签是窗口，后面这几个数也必须同口径（否则「近 5 分钟 · 15 请求」会把自加载累计
-                // 当成窗口量读，实测窗口内是 12 次、累计是 15 次）。累计量留在 tooltip。
-                if m.windowRequests > 0 { bits.append("\(m.windowRequests) 次请求") }
-                if m.windowTokensIn > 0 || m.windowTokensOut > 0 {
-                    bits.append("输入 \(compactCount(m.windowTokensIn)) / 输出 \(compactCount(m.windowTokensOut))")
+                bits.append("decode " + (dc.map { String(format: "%.1f tok/s", $0) } ?? "—"))
+                if m.requests > 0 { bits.append("\(m.requests) 次请求") }
+                if m.tokensIn > 0 || m.tokensOut > 0 {
+                    bits.append("输入 \(compactCount(m.tokensIn)) / 输出 \(compactCount(m.tokensOut))")
                 }
             }
         } else {
@@ -230,7 +218,7 @@ final class RuntimeRowView: NSView {
             } else {
                 d.append("本次加载后还没有请求")
             }
-            d.append("口径：速度与计数取近 5 分钟内的请求（无近期请求时取最近 3 次）；prefill 只统计真正读了新输入的请求")
+            d.append("口径：速度取瞬时（prefill 最近一次有新增输入的请求；decode 最近 3 秒实际生成，空闲显示最近一次）；请求 / 输入 / 输出为自本次加载累计")
         } else {
             d.append("未配置日志 / /metrics 指标来源 —— 在 registry.json 的 recipes 里填 log + metrics 即可")
             d.append("生图 / 视频服务填 media（comfyui 或 mlxserve），就会改显示轮次与每轮耗时")
@@ -265,19 +253,22 @@ final class RuntimeRowView: NSView {
 /// 运行时指标行的 tooltip：口径不放行上，挂这里（2026-11-29 用户令：运行时部分不显示
 /// 「近 5 分钟」「映射多少 GB」这类口径提示）。
 private func runtimeMetricTooltip(_ m: RuntimeMetric) -> String {
-    var lines = ["prefill / decode / 请求 / token：近 5 分钟内的请求；窗口里没有请求时取最近 3 次。"]
-    if let lv = m.liveDecodeTokS, lv > 0 {
-        lines.append(String(format: "decode 前一个数（%.1f tok/s）是瞬时值：最近 3 秒实际生成的 token"
-                       + "（引擎逐 token 计数）；「· 5min」是近 5 分钟已完成请求的均值。", lv))
-    }
+    var lines = ["prefill / decode 显示瞬时速度：prefill = 最近一次有新增输入的请求（prompt_read ÷ prompt_ms）；"
+                 + "decode = 最近 3 秒实际生成的 token/秒（引擎逐 token 计数），空闲时显示最近一次请求的解码速度。"]
     if !m.prefillLabel.isEmpty { lines.append("prefill 这条读数的来源：\(m.prefillLabel)。") }
     lines.append("prefill 只统计真正读了新输入的请求：前缀缓存命中占绝大多数的请求，prompt 阶段几乎全是"
                  + "缓存开销，算进去会出现十几 tok/s 的假数（分子只数新增 token，分母却含全部开销）。")
+    var windows: [String] = []
+    if let p = m.windowPrefillTokS { windows.append(String(format: "prefill %.0f tok/s", p)) }
+    if let d = m.windowDecodeTokS { windows.append(String(format: "decode %.1f tok/s", d)) }
+    if !windows.isEmpty {
+        lines.append("近 5 分钟均值（窗口内无请求时取最近 3 次）：" + windows.joined(separator: " · "))
+    }
     var totals: [String] = []
     if let p = m.prefillTokS { totals.append(String(format: "prefill %.0f tok/s", p)) }
     if let d = m.decodeTokS { totals.append(String(format: "decode %.1f tok/s", d)) }
-    if m.requests > 0 { totals.append("\(m.requests) 次请求") }
-    if !totals.isEmpty { lines.append("自本次加载累计：" + totals.joined(separator: " · ")) }
+    if !totals.isEmpty { lines.append("自本次加载累计速度：" + totals.joined(separator: " · ")) }
+    lines.append("请求数 / 输入 / 输出：自本次加载起的累计量。")
     return lines.joined(separator: "\n")
 }
 
@@ -471,7 +462,7 @@ final class CatalogRowView: NSView {
                 // 生图 / 视频：卡片上只留「几张 / 每张多久 / 当前这一张多久」
                 bits.append(contentsOf: mediaCompactLine(md))
             } else {
-                if let d = mt.windowDecodeTokS { bits.append(String(format: "decode %.0f tok/s", d)) }
+                if let d = mt.displayDecodeTokS { bits.append(String(format: "decode %.0f tok/s", d)) }
                 if mt.requests > 0 { bits.append("\(mt.requests) 请求") }
             }
             if !bits.isEmpty { metricLine = bits.joined(separator: " · ") }
@@ -488,8 +479,8 @@ final class CatalogRowView: NSView {
             if let md = mt.media {
                 detail.append(contentsOf: mediaDetailLines(md).prefix(2))
             } else {
-                if let p = mt.windowPrefillTokS {
-                    detail.append(String(format: "prefill %.0f tok/s（%@）", p, mt.prefillLabel.isEmpty ? mt.windowLabel : mt.prefillLabel))
+                if let p = mt.displayPrefillTokS {
+                    detail.append(String(format: "prefill %.0f tok/s", p))
                 }
                 if let c = mt.prefillTokS { detail.append(String(format: "自加载累计 %.0f tok/s", c)) }
                 if let t2 = mt.ttftAvgS { detail.append(String(format: "TTFT %.2fs", t2)) }
@@ -1243,6 +1234,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         updateManagerHeader(s)
         triggerEngineProbeIfNeeded()
         triggerCatalog()
+        hubRegistry = HubRegistry.load()
         updateRuntimeRows(s)
         // 蓄水池与清单无关：扫盘没完成时也要按预算先画出来（否则顶部面板空白）
         updatePoolBar()
@@ -1305,7 +1297,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             if i < rows.count {
                 row.isHidden = false
                 let resident = rows[i].memGB
-            row.update(name: rows[i].name + (rows[i].shared ? " *" : ""), state: rows[i].state, mem: resident)
+                // 引擎自报的权重名映射成登记的策略名（如权重文件名 → 该模型的对外 id），
+                // 与 AI 管理页「模型运行时」同一口径（DESIGN §3.36 · 2026-12-18）。
+                let shown = displayModelName(rows[i].name, registry: hubRegistry)
+                row.update(name: shown + (rows[i].shared ? " *" : ""), state: rows[i].state, mem: resident)
             } else if i == 0 {
                 row.isHidden = false
                 row.update(name: "未发现本地模型进程", state: .unregistered, mem: 0)
@@ -1476,7 +1471,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             let tree = e.pid.flatMap { MemoryAccounting.tree(rootPid: $0) }
             let residentGB = tree?.footprintGiB ?? e.memGB
             let act = actions.state(for: e.id)
-            row.update(name: e.title, engine: e.engineName,
+            row.update(name: runtimeRowTitle(entry: e, registry: hubRegistry), engine: e.engineName,
                        state: e.state, memGB: residentGB, metric: metric, action: act,
                        canStop: e.canStop, busy: (act?.phase.isBusy ?? false),
                        blockedReason: e.blockedReason)
@@ -1907,6 +1902,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             "12345|Some-Chat-Model-27B": RuntimeMetric(uptime: 8123, prefillTokS: 1684, decodeTokS: 53.2,
                                                       windowPrefillTokS: 2016, windowDecodeTokS: 71.4,
                                                       liveDecodeTokS: 118.3,
+                                                      recentPrefillTokS: 2140, recentDecodeTokS: 132.6,
                                                       windowLabel: "近 5 分钟", windowRequests: 9,
                                                       requests: 42, tokensIn: 184_320, tokensOut: 92_114,
                                                       ttftAvgS: 0.42, source: "引擎 /metrics（近 5 分钟 · prefill 用 prompt_read）",

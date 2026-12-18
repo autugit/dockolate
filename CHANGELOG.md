@@ -4,6 +4,35 @@ All notable changes to Dockolate are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/).
 
+## [1.9.8] — 2026-12-18
+
+### Changed — 运行时读数：速度＝瞬时，计数＝累计（用户报「输入输出一直偏小，不是累计数字」）
+
+- **运行时行 / 管理卡片 / `--mgmt-list` 同一口径**：prefill / decode 显示**瞬时速度**，
+  请求数 / 输入 / 输出显示**自本次加载累计**（引擎 `totals`）。此前这些位置显示的是
+  5 分钟窗口内的小数字（窗口只覆盖最近几分钟，远小于自加载累计）。
+- **prefill 瞬时** = 逐次记录里最近一条过样本门槛（新读 ≥128 token）请求的 `prompt_read ÷ prompt_ms`
+  （`recentPrefillTokS`）；**decode 瞬时** = 最近 3 秒引擎逐 token 计数（`live.decode_tok_s`），
+  空闲（0）时回落最近一次请求的 `output_tokens ÷ decode_ms`（`recentDecodeTokS`，停下来还能看刚才的表现）。
+- 5 分钟窗口值不再上运行时行，改为只留在 tooltip / 展开区作参考；只有累计读数的引擎
+  （Splash 日志 / Prometheus）回落到它们唯一的读数（标签如实写「自本次加载」）。
+- tooltip / 展开区 / DESIGN §3.35 口径说明同步改；`--self-test-manager` 新增 12 条断言
+  （瞬时 prefill 跳过缓存续写、live 优先于 recent、计数取累计而非窗口、无 live 块不编数）。
+
+### Fixed — ComfyUI 模型运行时行只显示引擎名、不显示模型名
+
+- **根因**：ComfyUI 是「一引擎多模型」的服务配方，目录条目标题 = 服务名（`ComfyUI（生图服务）`）；
+  引擎探针已从 `/queue` + `/history` 的 workflow 里读出模型名（`runtimeName`），运行时行却只渲染 `title`。
+- **改成**：服务类配方的运行时行行首用引擎自报的模型名，并映射成登记的对外策略名
+  （权重文件名归一后与登记的策略 id / 别名做子串匹配，取最长命中；认不出就原样显示，不编）。首页「本机 AI 模型」列表同口径。
+- 刚启动还没接过活的 ComfyUI（`/queue` 与 `/history` 都空）照旧显示服务标题，不编模型名；
+  模型管理器卡片标题不变。DESIGN 新增 §3.36；`--self-test-manager` 新增 6 条断言。
+
+### Added — 瞬时解码速度 `live.decode_tok_s`（2026-12-07 · 卡 t_0e03a680）
+
+- `RuntimeMetric.liveDecodeTokS` + `JSONMetrics.parse` 解析 `live.decode_tok_s` +
+  `MetricsStore.metric(for:)` 汇总层拷贝；引擎包装层逐 token 计数（3 秒滑窗）。
+
 ## [1.9.7] — 2026-12-05
 
 ### Added

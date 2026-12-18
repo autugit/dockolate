@@ -52,8 +52,15 @@ struct RuntimeMetric {
     var windowDecodeTokS: Double? = nil
     /// 瞬时解码速度（DESIGN.md §3.35 · 2026-12-07 补段）：最近 3 秒实际生成的 token/秒，
     /// 来自引擎 /metrics 的 `live.decode_tok_s`（包装层逐 token 计数）。
-    /// nil 或 0 = 最近 3 秒没有生成（界面只显示窗口值，不显示「0 tok/s」）。
+    /// nil 或 0 = 最近 3 秒没有生成（空闲时界面回落到最近一次请求的 decode 速度）。
     var liveDecodeTokS: Double? = nil
+    /// 最近一次请求的 prefill 速度（DESIGN §3.35 · 2026-12-18 用户令）：运行时行的「瞬时」主值。
+    /// 取逐次记录里最近一条有新增输入（过 PrefillSample 门槛）的 prompt_read ÷ prompt_ms。
+    /// 日志 / Prometheus 这类没有逐次记录的引擎保持 nil（界面回落它们的唯一读数）。
+    var recentPrefillTokS: Double? = nil
+    /// 最近一次请求的 decode 速度（output_tokens ÷ decode_ms）：瞬时（live）为 0 或引擎不提供时用它
+    /// ——「停下来还能看刚才的表现」。同样只对逐次记录（JSON /metrics）引擎有值。
+    var recentDecodeTokS: Double? = nil
     var windowLabel: String = ""          // "近 5 分钟" / "最近 3 次"；空串 = 窗口与回落都没有可用记录
     /// prefill 这一项自己的来源（它比另外几项多一道样本门槛，见 `PrefillSample`）：
     /// "近 5 分钟" / "最近 N 次有新增输入" / "当前请求" / "自本次加载"；空串 = 没有 prefill 读数。
@@ -72,6 +79,30 @@ struct RuntimeMetric {
     /// 有它就**不再显示** prefill / decode —— 媒体模型没有这两个阶段。
     var media: MediaMetric? = nil
     var hasThroughput: Bool { windowPrefillTokS != nil || windowDecodeTokS != nil || prefillTokS != nil || decodeTokS != nil }
+}
+
+// ============================================================
+// MARK: - 运行时行的主读数（2026-12-18 用户令：速度=瞬时，计数=累计）
+// ============================================================
+//
+// 用户原话：「应该是预填和解码显示瞬时速度，请求、输入输出显示累计量。」
+// ⇒ 运行时行不再显示 5 分钟窗口的速度与小窗口计数；窗口值只留在 tooltip / 展开区作参考。
+// 界面、管理卡片、`--mgmt-list` 都走这两个属性，⛔ 不要各拼一套回落链。
+
+extension RuntimeMetric {
+    /// 运行时行的 prefill 主读数（瞬时）：逐次记录里最近一次有新增输入的 prefill 速度。
+    /// 只用累计读数的引擎（日志 / Prometheus）没有逐次记录，回落到窗口 / 累计位
+    /// （它们在 `source` / `prefillLabel` 里已如实写明「自本次加载」）。
+    var displayPrefillTokS: Double? {
+        recentPrefillTokS ?? windowPrefillTokS ?? prefillTokS
+    }
+
+    /// 运行时行的 decode 主读数（瞬时）：最近 3 秒实际生成速度（`live.decode_tok_s`）> 0 时用它；
+    /// 空闲（0）或引擎不提供时回落到最近一次请求的 decode 速度；再没有就回落窗口 / 累计读数。
+    var displayDecodeTokS: Double? {
+        if let lv = liveDecodeTokS, lv > 0 { return lv }
+        return recentDecodeTokS ?? windowDecodeTokS ?? decodeTokS
+    }
 }
 
 // ============================================================
@@ -445,7 +476,18 @@ enum JSONMetrics {
                 return (tm, read, pm, ot, dm)
             }
 
-            // —— 累计（自本次加载起；只作对照，不再当主值）——
+            // —— 最近一次（瞬时口径 · 2026-12-18 用户令）：运行时行的 prefill / decode 主值 ——
+            // prefill 取最近一条过样本门槛（新读 ≥128 token）的请求；decode 取最近一条有生成耗时的请求。
+            // 按 time 排序（time=0 的排在前面，不参与「最近」判定时仍按原顺序兜底）。
+            let chronological = parsed.sorted { $0.time < $1.time }
+            if let last = chronological.last(where: { PrefillSample.usable(read: $0.read, promptMs: $0.pm) }) {
+                out.recentPrefillTokS = last.read / (last.pm / 1000)
+            }
+            if let last = chronological.last(where: { $0.out > 0 && $0.dm > 50 }) {
+                out.recentDecodeTokS = last.out / (last.dm / 1000)
+            }
+
+            // —— 累计（自本次加载起；窗口 / 最近一次之外作对照）——
             var readTokens = 0.0, promptMs = 0.0, outTokens = 0.0, decodeMs = 0.0
             var counted = 0
             for r in parsed {
@@ -597,6 +639,9 @@ final class MetricsStore {
             // 瞬时解码速度（DESIGN §3.35 · 2026-12-07）：这里必须一起拷——
             // 只改 parse 不改汇总层 ⇒ 界面与 --mgmt-list 同时显示「—」（历史坑）。
             out.liveDecodeTokS = j.liveDecodeTokS
+            // 最近一次请求的 prefill / decode 速度（2026-12-18 用户令）：同样要在汇总层一起拷。
+            out.recentPrefillTokS = j.recentPrefillTokS
+            out.recentDecodeTokS = j.recentDecodeTokS
             out.windowLabel = j.windowLabel
             out.windowRequests = j.windowRequests
             out.windowTokensIn = j.windowTokensIn

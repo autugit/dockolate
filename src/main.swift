@@ -1103,21 +1103,19 @@ if CommandLine.arguments.contains("--mgmt-list")
             if let row = runtime.rows.first(where: { $0.port == e.port && !e.runtimeName.isEmpty && $0.name == e.runtimeName }),
                let m = ms.metric(for: row, recipe: e.recipe) {
                 let up = m.uptime.map(prettyUptime) ?? "—"
+                let title = runtimeRowTitle(entry: e, registry: reg)
+                let titleTag = title == e.title ? "" : "「\(title)」"
                 if let md = m.media {
                     var line = "运行 " + up
                     for bit in mediaSummaryLine(md) { line += " · " + bit }
-                    print("      ↳ " + line + " · " + m.source + (m.note.isEmpty ? "" : "（" + m.note + "）"))
+                    print("      ↳ " + titleTag + line + " · " + m.source + (m.note.isEmpty ? "" : "（" + m.note + "）"))
                 } else {
-                    let pf = m.windowPrefillTokS.map { String(format: "%.0f", $0) } ?? "—"
-                    let dc = m.windowDecodeTokS.map { String(format: "%.1f", $0) } ?? "—"
-                    // decode 两个数并列（DESIGN §3.35 · 2026-12-07）：瞬时 + 5min；
-                    // 瞬时为 0 只显示窗口值（与界面运行时行同一口径）。
-                    var dec = "decode \(dc) tok/s"
-                    if let lv = m.liveDecodeTokS, lv > 0 {
-                        dec = String(format: "decode %.1f tok/s", lv)
-                            + (m.windowDecodeTokS.map { " · 5min " + String(format: "%.1f tok/s", $0) } ?? "")
-                    }
-                    print("      ↳ 运行 \(up) · prefill \(pf) tok/s · \(dec) · \(m.windowRequests) 请求 · 输入/\(m.windowTokensIn) 输出/\(m.windowTokensOut) · \(m.source)")
+                    // 2026-12-18 用户令（DESIGN §3.35 补段）：预填 / 解码显示瞬时速度，
+                    // 请求 / 输入 / 输出显示自本次加载累计（与界面运行时行同一口径）。
+                    let pf = m.displayPrefillTokS.map { String(format: "%.0f", $0) } ?? "—"
+                    let dc = m.displayDecodeTokS.map { String(format: "%.1f", $0) } ?? "—"
+                    // 服务类配方（ComfyUI）运行时行显示的是引擎自报的模型名（DESIGN §3.36）
+                    print("      ↳ \(titleTag)运行 \(up) · prefill \(pf) tok/s · decode \(dc) tok/s · \(m.requests) 请求 · 输入 \(m.tokensIn) / 输出 \(m.tokensOut) · \(m.source)")
                 }
             }
         }

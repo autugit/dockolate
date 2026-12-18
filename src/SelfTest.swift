@@ -320,6 +320,88 @@ final class SelfTest {
         }
         check("没有 live 块 ⇒ 瞬时为 nil（不编数）", JSONMetrics.parse(json)?.liveDecodeTokS == nil)
 
+        // 速度=瞬时 / 计数=累计（DESIGN §3.35 · 2026-12-18 用户令）：
+        // 用户报「输入输出一直偏小、好像不是累计」——之前显示的是 5 分钟窗口里那几个小数字；
+        // 口径改成：prefill / decode 显示瞬时（prefill = 最近一次有新增输入的请求；
+        // decode = 最近 3 秒引擎计数，空闲回落最近一次请求）；请求 / 输入 / 输出显示自本次加载累计。
+        print("== 瞬时速度 + 累计计数（2026-12-18 用户令）==")
+        let recentJSON: [String: Any] = [
+            "since": nowTs - 3600,
+            "totals": ["requests": 42, "prompt_tokens": 99_999, "output_tokens": 8_888],
+            "requests": [
+                // 窗口外：新读 2000 / 1000ms ⇒ 2000 tok/s；输出 100 / 1000ms
+                ["time": nowTs - 400, "prompt_read": 2000, "prompt_ms": 1000,
+                 "output_tokens": 100, "decode_ms": 1000],
+                // 窗口内：500 / 500ms ⇒ 1000 tok/s；输出 100 / 1000ms ⇒ 100 tok/s
+                ["time": nowTs - 100, "prompt_read": 500, "prompt_ms": 500,
+                 "output_tokens": 100, "decode_ms": 1000],
+                // 窗口内、最近一条有新增输入：1000 / 500ms ⇒ 2000 tok/s；输出 300 / 1500ms ⇒ 200
+                ["time": nowTs - 10, "prompt_read": 1000, "prompt_ms": 500,
+                 "output_tokens": 300, "decode_ms": 1500],
+                // 时间上最后一条是缓存续写（只读 5 token）⇒ prefill 的「最近一次」必须跳过它；
+                // 它自己的 decode 50 / 500ms = 100 tok/s 是最近一次解码速度。
+                ["time": nowTs - 5, "prompt_read": 5, "prompt_ms": 1200,
+                 "output_tokens": 50, "decode_ms": 500],
+            ],
+            "live": ["prefill_tok_s_mean": 0.0, "decode_tok_s": 0.0],
+        ]
+        if let m = JSONMetrics.parse(recentJSON) {
+            eq("瞬时 prefill = 最近一条合格样本（跳过末尾的缓存续写）", m.recentPrefillTokS ?? -1,
+               2000.0, tol: 0.5)
+            eq("最近一次 decode = 50 / 0.5s", m.recentDecodeTokS ?? -1, 100.0, tol: 0.5)
+            // 主读数（瞬时）优先于窗口：窗口 prefill = (500+1000)/1000ms = 1500，decode = 450/3s = 150
+            eq("窗口 prefill 仍是 1500（只作 tooltip 参考）", m.windowPrefillTokS ?? -1, 1500.0, tol: 0.5)
+            eq("窗口 decode 仍是 150（只作 tooltip 参考）", m.windowDecodeTokS ?? -1, 150.0, tol: 0.5)
+            eq("行上 prefill 取瞬时 2000，不是窗口 1500", m.displayPrefillTokS ?? -1, 2000.0, tol: 0.5)
+            eq("行上 decode：live=0 空闲 ⇒ 回落最近一次 100", m.displayDecodeTokS ?? -1, 100.0, tol: 0.5)
+            eq("请求数 = 累计 42（不是窗口 3）", Double(m.requests), 42)
+            eq("输入 token = 累计 99999（不是窗口 1505）", Double(m.tokensIn), 99_999)
+            eq("输出 token = 累计 8888（不是窗口 450）", Double(m.tokensOut), 8_888)
+            eq("窗口计数仍保留（附注）", Double(m.windowRequests), 3)
+        } else {
+            check("瞬时/累计合成数据能解析", false)
+        }
+        // live 有生成时 decode 用瞬时（最近 3 秒），prefill 不受影响
+        var recentLive = recentJSON
+        recentLive["live"] = ["prefill_tok_s_mean": 0.0, "decode_tok_s": 117.5]
+        if let m = JSONMetrics.parse(recentLive) {
+            eq("decode 有生成时用瞬时 117.5", m.displayDecodeTokS ?? -1, 117.5, tol: 1e-6)
+            eq("最近一次 decode 不被 live 污染", m.recentDecodeTokS ?? -1, 100.0, tol: 0.5)
+        } else {
+            check("带 live 的合成数据能解析", false)
+        }
+
+        // 服务类配方（ComfyUI）运行时行的模型名（DESIGN §3.36 · 2026-12-18 用户令）：
+        // 行首只显示「ComfyUI（生图服务）· ComfyUI」没有模型名 → 用引擎自报的权重名映射登记的策略名。
+        print("== 服务类运行时行的模型名（ComfyUI）==")
+        var reg = HubRegistry(source: "self-test", entries: [:])
+        reg.entries["Acme-Image-26B"] = HubPolicyEntry(id: "Acme-Image-26B", recipe: "comfyui")
+        reg.entries["Acme-Video-3"] = HubPolicyEntry(id: "Acme-Video-3", recipe: "comfyui")
+        eqS("权重名 → 登记的策略名", displayModelName("acme_image_26b_bf16", recipeID: "comfyui", registry: reg),
+            "Acme-Image-26B")
+        eqS("同引擎多模型按名字区分",
+            displayModelName("acme_video_3_pruned_int8", recipeID: "comfyui", registry: reg),
+            "Acme-Video-3")
+        eqS("认不出的权重名原样显示（不编名字）",
+            displayModelName("some_unknown_weights", recipeID: "comfyui", registry: reg), "some_unknown_weights")
+        eqS("别家配方的策略不参与匹配",
+            displayModelName("acme_image_26b_bf16", recipeID: "other-engine", registry: reg), "acme_image_26b_bf16")
+        if let comfyR = LaunchRecipe.parse(["id": "comfyui", "kind": "service", "port": 8188,
+                                            "media": "comfyui", "title": "ComfyUI（生图服务）"]) {
+            let withModel = CatalogEntry(id: "recipe:comfyui", title: "ComfyUI（生图服务）", subtitle: "",
+                                         category: .service, runtimeName: "acme_image_26b_bf16",
+                                         engineName: "ComfyUI", recipe: comfyR)
+            eqS("ComfyUI 运行时行显示模型名（不是引擎名）",
+                runtimeRowTitle(entry: withModel, registry: reg), "Acme-Image-26B")
+            let justStarted = CatalogEntry(id: "recipe:comfyui", title: "ComfyUI（生图服务）", subtitle: "",
+                                           category: .service, runtimeName: "ComfyUI",
+                                           engineName: "ComfyUI", recipe: comfyR)
+            eqS("刚启动还没模型名 ⇒ 照旧显示条目名（不编）",
+                runtimeRowTitle(entry: justStarted, registry: reg), "ComfyUI（生图服务）")
+        } else {
+            check("comfyui 服务配方能解析", false)
+        }
+
         print("== 目录归组与对账 ==")
         // 真实形态：主权重在 `<模型目录>/transformer`，部件在同级 vae / text_encoder 下
         var mainID = ModelIdentity()

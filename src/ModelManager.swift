@@ -900,6 +900,46 @@ enum ModelCatalog {
     }
 }
 
+// ============================================================
+// MARK: - 运行时行的模型名（DESIGN §3.36 · 2026-12-18 用户令）
+// ============================================================
+//
+// 用户报：「ComfyUI 当中的模型运行时只显示引擎名，不显示模型名。」
+// 根因：ComfyUI 是「一引擎多模型」的服务配方，条目名 = 服务/引擎名；引擎探针其实从
+// `/queue` + `/history` 的 workflow 里读到了模型名（`runtimeName`，引擎自报的权重文件名），
+// 但运行时行只渲染条目的 `title` ⇒ 行首只看到「ComfyUI（生图服务）· ComfyUI」。
+// 修法：服务类配方的运行时行用引擎自报的模型名；能对上登记的策略名就显示策略名。
+
+/// 引擎自报的模型名 → 登记的策略名（权重文件名 → 对外模型 id）。
+/// 匹配规则：策略 id / 别名归一化后（去掉分隔符与扩展名）是自报名的子串，取最长命中
+/// （同长按 id 字典序定序，别让 Dictionary 遍历顺序随机）。
+/// 给 `recipeID` 时只在该配方的策略里找（ComfyUI 一个引擎挂多个模型，按配方收窄）。匹配不上原样返回。
+func displayModelName(_ reported: String, recipeID: String? = nil, registry: HubRegistry) -> String {
+    let key = normName(reported)
+    guard key.count >= 4 else { return reported }
+    var best: (len: Int, id: String)? = nil
+    for pol in registry.entries.values.sorted(by: { $0.id < $1.id }) {
+        if let r = recipeID, let pr = pol.recipe, pr != r { continue }
+        for cand in [pol.id] + pol.aliases {
+            let ck = normName(cand)
+            guard ck.count >= 4, key.contains(ck) else { continue }
+            if best == nil || ck.count > best!.len { best = (ck.count, pol.id) }
+        }
+    }
+    return best?.id ?? reported
+}
+
+/// 模型运行时行的显示名：普通条目 = 条目标题（一直如此）；
+/// 服务类配方（`kind == "service"`，ComfyUI 这类）的条目标题是服务/引擎名 ⇒
+/// 用引擎自报的模型名（`runtimeName`），映射成策略名更亲近（见 `displayModelName`）。
+/// 探针还没拿到模型名（刚启动、还没接过活）时照旧显示条目标题，不编名字。
+func runtimeRowTitle(entry e: CatalogEntry, registry: HubRegistry) -> String {
+    guard e.recipe?.kind == "service" else { return e.title }
+    let reported = e.runtimeName.trimmingCharacters(in: .whitespaces)
+    guard !reported.isEmpty, reported != e.engineName, reported != e.title else { return e.title }
+    return displayModelName(reported, recipeID: e.recipe?.id, registry: registry)
+}
+
 private func abbreviate(_ p: String) -> String {
     let home = NSHomeDirectory()
     return p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
