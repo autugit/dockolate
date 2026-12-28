@@ -33,6 +33,7 @@ echo '{"op":"status"}' | $DOCKOLATE --api -   # 从 stdin 读
 | `model.launch` | 按配方拉起，可选等端口就绪 |
 | `model.stop` | 按配方的 stop 停；没 stop 要 `force:true` |
 | `config.get` / `config.set` | `reserveGB` / `scanDirs` |
+| `provider.set` | 改中枢绑定地址 `provider.host`（仅 127.0.0.1 / 0.0.0.0 / 合法 IPv4；重启中枢后生效） |
 | `workgroup.list` / `.add` / `.remove` | 工作组 |
 | `doctor` | 完整性 + 配置 + LaunchAgent + 中枢自检 |
 
@@ -81,6 +82,10 @@ $DOCKOLATE --api '{
 该配方已有条目 → 跳过并在 `model_entry.note` 说明。缺 `upstream_model` /
 `context_window` → 出警告（引擎侧 id 与上下文窗口，选单读得到才好用）。
 
+**客户端接入（1.9.21）**：对外接入二级页一屏取齐 `Base URL`（含 `/v1`）、`API 协议` = `openai-completions`、Key 区、
+`模型目录`（显示名 / ID / 上下文与最大输出双读数 / 复制 ID）；`GET /v1/models` 每条 `data[]` 顶层带
+`name` / `display_name` = `display_name ?? title ?? summary ?? id`（与模型目录同源；DSH 发现读这两个键）。
+
 字段规则（`model.add` / `model.update` 同一套）：
 
 | 字段 | 必填 | 说明 |
@@ -115,6 +120,34 @@ $DOCKOLATE --api '{"op":"model.remove","id":"my-chat-model","stop":true}'
 $DOCKOLATE --api '{"op":"config.get"}'
 $DOCKOLATE --api '{"op":"config.set","config":{"reserveGB":8,"scanDirs":["~/models","/Volumes/models"]}}'
 ```
+
+### 3.1 改中枢绑定地址（provider.set）
+
+```bash
+$DOCKOLATE --api '{"op":"provider.set","provider":{"host":"0.0.0.0"}}'
+# → {"ok":true,"provider":{"host":"0.0.0.0",…},"restart_required":true,…}
+```
+
+- 只动 `provider.host` 一个键，registry 其余内容（含未知键）原样保留；写前自动备份。
+- 仅接受 `127.0.0.1` / `0.0.0.0` / 合法 IPv4 字面量；其它值拒绝（退出码 4）。
+- **写完要重启中枢服务才生效**（hub 不托管引擎，重启不动在跑模型）；
+  生效与否看 `--provider-status` 的 `bound_host`/`bound_port`（生效值）与 `provider.host`（配置值）是否一致。
+
+### 3.2 对外接入 Key（--keys）
+
+```bash
+$DOCKOLATE --keys create "某客户端" --scope inference --models "*"     # 打印完整 Key 并明文落盘
+$DOCKOLATE --keys list [--json]                                        # 明文常显（文本 key 列 / JSON plaintext；已吊销 —/空）
+$DOCKOLATE --keys reissue <id>                                         # 重签明文（旧版已用过的 Key 用；旧 Key 立即失效）
+$DOCKOLATE --keys revoke <id|prefix>                                   # 歧义 ⇒ 列候选 id，退出码 2
+$DOCKOLATE --keys rename <id> <新名字>
+```
+
+存储 `provider-keys.json`（0600，原子写 + 备份，`version: 2`）：每条存 SHA256 hash + 前 10 字符前缀 + **明文 `plaintext`**
+（内部使用，方便为主 —— 2026-12-24 用户裁定；GUI 卡片与 `--keys list` 持续显示完整 Key，不再有「只显示一次」的弹窗）。
+`authenticate` 仍只比 hash。吊销即时生效（中枢 mtime 缓存，不用重启）。
+旧版（version 1，无明文）活跃 Key：从未用过（`lastUsedAt` 为空）⇒ 加载时自动重签补明文；已用过 ⇒ 不静默换钥，
+用 `--keys reissue <id>` / GUI「重签明文」显式重签；已吊销条目不动。入站鉴权规则见 `docs/API.md`「入站鉴权」。
 
 ## 4. 拉起 / 停止
 
@@ -183,9 +216,9 @@ $DOCKOLATE --doctor --text        # 人能读的版本
 
 | 位置 | 谁拥有 | 用途 |
 |---|---|---|
-| `/Applications/Dockolate.app` | `root:wheel`，只读 | **发布版**（AI 改不动） |
-| `~/Applications/Dockolate.app` | 你自己 | 开发版（`./build.sh --install`） |
+| `/Applications/Dockolate.app` | `root:wheel`，只读 | 唯一安装版（GUI + 中枢同一个 app；AI 改不动） |
 
-- 安装 / 升级发布版：`./build.sh && bash tools/install-system.command`（要输管理员密码）。
-- 回滚：`./build.sh --rollback`（开发版）或把 `~/Applications/_prev/` 里的旧 `.app` 拷回 `/Applications`。
+- 单 app（G371）：中枢（`--serve` / `--hub`）就在 `Dockolate.app` 里，不再有独立的 `DockolateHub.app`，也不再装 `~/Applications` 开发副本。
+- 构建 / 增量更新：`./build.sh && bash tools/install-system.command`（要输管理员密码）。更新是**原地增量**：逐文件 SHA-256 比较，只替换变化/新增的文件，同一个 bundle 路径与 bundle id；LaunchAgent 内容不变就不重写，无变化不重签不重启。
+- 回滚：`./build.sh --rollback` 找到最近快照，`bash tools/install-system.command --src "<快照.app>"` 走同一条增量通道回滚。
 - 程序本体被改过时：启动会弹提示，`--doctor` 会列出是哪个文件；重装即可恢复。

@@ -49,6 +49,10 @@ enum DS {
     static func text(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
         NSFont.systemFont(ofSize: size, weight: weight)
     }
+    /// 真等宽字体（字母 / 数字 / 符号全等宽）——API Key 明文行用；`mono()` 是等宽数字，字母仍比例宽。
+    static func monospace(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+        NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+    }
     static let bigStat   = mono(30, .semibold)
     static let summary   = mono(15, .semibold)
     static let body      = text(13)
@@ -61,10 +65,31 @@ enum DS {
     // ---- 间距 / 圆角 ----
     static let pageInset: CGFloat = 20
     static let cardInset: CGFloat = 16
+    /// G369（2026-12-27 用户令）：收起态仪表盘无白底板/窄页边 —— 左右 10、底 6、顶 0（直接坐在窗口底上）
+    static let pageInsetCompact: CGFloat = 10
+    static let pageInsetCompactBottom: CGFloat = 6
     static let cardGap: CGFloat = 14
     static let stackGap: CGFloat = 8
     static let rowGap: CGFloat = 6
     static let cardRadius: CGFloat = 12
+}
+
+// ============================================================
+// MARK: - 双读数格式化（/v1/models 容量 ↔ GUI 模型目录，同一口径）
+// ============================================================
+
+/// 单个容量值：能被 1 Mi 整除 → `nM`；能被 1024 整除 → `nK`；否则只给原始整数；
+/// nil → `—`。K/M 时把原始整数放进全角括号（DSH 表单要手填原始值）。
+func tokenCountLabel(_ value: Int?) -> String {
+    guard let v = value else { return "—" }
+    if v > 0 && v % 1_048_576 == 0 { return "\(v / 1_048_576)M（\(v)）" }
+    if v > 0 && v % 1024 == 0 { return "\(v / 1024)K（\(v)）" }
+    return "\(v)"
+}
+
+/// 模型目录行3：`上下文 … · 最大输出 …`（缺失按真实 nil 显示 `—`，不编数）。
+func capacityReading(context: Int?, maxTokens: Int?) -> String {
+    "上下文 \(tokenCountLabel(context)) · 最大输出 \(tokenCountLabel(maxTokens))"
 }
 
 // ============================================================
@@ -130,12 +155,27 @@ final class CardView: NSView {
     let body: NSStackView
     private let titleLabel: NSTextField
     private let subtitleLabel: NSTextField
+    // G369：内边距约束存下来，收起态可切「无底板/无内边距」
+    private var insetTop: NSLayoutConstraint!
+    private var insetBottom: NSLayoutConstraint!
+    private var insetLead: NSLayoutConstraint!
+    private var insetTrail: NSLayoutConstraint!
 
-    init(title: String, subtitle: String? = nil) {
+    init(title: String, subtitle: String? = nil, centerTitle: Bool = false) {
         titleLabel = dkLabel(title, font: DS.text(13, .semibold), color: DS.ink)
         subtitleLabel = dkLabel(subtitle ?? "", font: DS.caption, color: DS.inkTertiary)
         subtitleLabel.isHidden = (subtitle ?? "").isEmpty
-        headerRow = dkHStack([titleLabel, dkSpacer(), subtitleLabel], spacing: 10)
+        if centerTitle {
+            // G303（2026-12-23 用户令②）：标题在整卡宽度水平居中——两侧等强度占位均分，
+            // 无 subtitle 占位、无右侧空列；默认（左对齐 + 副标题）行为不变。
+            // ⚠ 实测纯 spacer 均分在 .fill 分布下不稳（标题贴右），加 centerX 钉死兜底。
+            titleLabel.alignment = .center
+            titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            headerRow = dkHStack([dkSpacer(), titleLabel, dkSpacer()], spacing: 10)
+            titleLabel.centerXAnchor.constraint(equalTo: headerRow.centerXAnchor).isActive = true
+        } else {
+            headerRow = dkHStack([titleLabel, dkSpacer(), subtitleLabel], spacing: 10)
+        }
         body = dkVStack([], spacing: DS.stackGap)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -147,18 +187,35 @@ final class CardView: NSView {
 
         let content = dkVStack([headerRow, body], spacing: 10)
         addSubview(content)
-        NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: topAnchor, constant: DS.cardInset),
-            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -DS.cardInset),
-            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: DS.cardInset),
-            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -DS.cardInset),
-        ])
+        insetTop = content.topAnchor.constraint(equalTo: topAnchor, constant: DS.cardInset)
+        insetBottom = content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -DS.cardInset)
+        insetLead = content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: DS.cardInset)
+        insetTrail = content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -DS.cardInset)
+        NSLayoutConstraint.activate([insetTop, insetBottom, insetLead, insetTrail])
         // 卡片宽度跟随页面：header 与 body 都要撑满
         body.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         headerRow.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    /// G370（2026-12-27）：隐藏的卡不参与窗口最小尺寸（否则隐藏的运行时卡 432 宽会把收起态窗口撑住、拉不小）
+    override var fittingSize: NSSize {
+        if isHidden { return NSSize(width: 0, height: super.fittingSize.height) }
+        return super.fittingSize
+    }
+
+    /// G369（2026-12-27 用户令）：收起态仪表盘卡「去白底板」——背景透明、无边框、无圆角、内边距 0，内容直接坐在窗口上
+    func setFlush(_ on: Bool) {
+        layer?.backgroundColor = (on ? NSColor.clear : DS.cardBG).cgColor
+        layer?.borderWidth = on ? 0 : 1
+        layer?.cornerRadius = on ? 0 : DS.cardRadius
+        let ci = on ? 0 : DS.cardInset
+        insetTop.constant = ci
+        insetBottom.constant = -ci
+        insetLead.constant = ci
+        insetTrail.constant = -ci
+    }
 
     func setSubtitle(_ s: String) {
         subtitleLabel.stringValue = s
@@ -343,6 +400,11 @@ final class PageView: NSView {
     let scroll = NSScrollView()
     private let doc = FlippedView()
     private let stack = NSStackView()
+    // G369：页面四周约束存下来 —— 仪表盘页收起态可切窄页边（顶 0 / 底 6 / 左右 10）
+    private var insTop: NSLayoutConstraint!
+    private var insBottom: NSLayoutConstraint!
+    private var insLead: NSLayoutConstraint!
+    private var insTrail: NSLayoutConstraint!
 
     init() {
         super.init(frame: .zero)
@@ -372,18 +434,38 @@ final class PageView: NSView {
         doc.addSubview(stack)
 
         let clip = scroll.contentView
+        insTop = stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: DS.pageInset)
+        insBottom = stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -DS.pageInset)
+        insLead = stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: DS.pageInset)
+        insTrail = stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -DS.pageInset)
+        // G370（2026-12-27）：doc.width == clip.width 降为 750 —— 内容比窗口宽时允许文档保持内容宽（横向由滚动视图裁掉），
+        // 不再经 required 链把窗口最小宽撑到内容宽。
+        let docW = doc.widthAnchor.constraint(equalTo: clip.widthAnchor)
+        docW.priority = NSLayoutConstraint.Priority(750)
         NSLayoutConstraint.activate([
             doc.topAnchor.constraint(equalTo: clip.topAnchor),
             doc.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
-            doc.widthAnchor.constraint(equalTo: clip.widthAnchor),
-            stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: DS.pageInset),
-            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -DS.pageInset),
-            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: DS.pageInset),
-            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -DS.pageInset),
+            docW,
+            insTop, insBottom, insLead, insTrail,
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    /// G370（2026-12-27）：隐藏的页不参与窗口最小尺寸限定 —— 隐藏的「资源管理器」详细页内容最小宽 461，
+    /// 会把收起态窗口钉在 ≥461，拖不小。
+    override var fittingSize: NSSize {
+        if isHidden { return NSSize(width: 0, height: super.fittingSize.height) }
+        return super.fittingSize
+    }
+
+    /// G369（2026-12-27 用户令）：仪表盘页收起态窄页边（顶 0 / 底 6 / 左右 10）；展开态恢复标准页边
+    func setDashboardCompact(_ on: Bool) {
+        insTop.constant = on ? 0 : DS.pageInset
+        insBottom.constant = on ? -DS.pageInsetCompactBottom : -DS.pageInset
+        insLead.constant = on ? DS.pageInsetCompact : DS.pageInset
+        insTrail.constant = on ? -DS.pageInsetCompact : -DS.pageInset
+    }
 
     func addCard(_ c: NSView) {
         stack.addArrangedSubview(c)
@@ -392,5 +474,25 @@ final class PageView: NSView {
 
     func removeAllCards() {
         for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
+    }
+
+    /// 验收用：把某张卡从页面流里摘下来单独渲染（页内宽度约束会把 frame 拉回页宽）
+    func detachCard(_ c: NSView) {
+        stack.removeArrangedSubview(c)
+        c.removeFromSuperview()
+    }
+
+    /// 验收用：页内卡片标题按加入顺序（= 页序）
+    func cardOrderTitles() -> [String] {
+        stack.arrangedSubviews.compactMap { v in
+            ((v as? CardView)?.headerRow.arrangedSubviews.first as? NSTextField)?.stringValue
+        }
+    }
+
+    /// G293：仪表盘态量高——doc 的拟合高（= 内容栈 + 2×pageInset）。
+    /// 调用方减一个 pageInset、加小底边距（≤12 pt）即得窗口内容高度目标。
+    func fittedDocHeight() -> CGFloat {
+        layoutSubtreeIfNeeded()
+        return max(doc.frame.height, stack.frame.height + 2 * DS.pageInset)
     }
 }

@@ -6,7 +6,7 @@
 #       名字像 _DockolateHub-1.8.3-r1.app、_Dockolate-1.8.2-replaced.app。
 # 成因：早期替换流程先把旧包改名留在原地（而不是挪进 ~/Applications/_prev），
 #       于是每升一次级就多一个孤儿包；这些包没有任何 LaunchAgent 引用。
-# 处置：全部挪进「废纸篓」（可还原），不 rm。真身只留 Dockolate.app 与 DockolateHub.app。
+# 处置：全部挪进「废纸篓」（可还原），不 rm。真身只留 Dockolate.app（DockolateHub.app 已并入 Dockolate，见到同样清）。
 #
 # 用法：双击本文件（终端会要管理员密码）
 #   bash tools/purge-stale-apps.command          # 真删（挪废纸篓）
@@ -19,12 +19,12 @@ DRY=0
 APP_DIR=/Applications
 TRASH="$HOME/.Trash"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-KEEP=("Dockolate.app" "DockolateHub.app")
+KEEP=("Dockolate.app")
 
 # 只认「真身以外」的 Dockolate 包：_Dockolate*.app / Dockolate*.old / *.bak*
 shopt -s nullglob
 TARGETS=()
-for p in "$APP_DIR"/_Dockolate*.app "$APP_DIR"/Dockolate*.old "$APP_DIR"/Dockolate*.bak*; do
+for p in "$APP_DIR"/_Dockolate*.app "$APP_DIR"/DockolateHub*.app "$APP_DIR"/Dockolate*.old "$APP_DIR"/Dockolate*.bak*; do
   base="$(basename "$p")"
   skip=0
   for k in "${KEEP[@]}"; do [[ "$base" == "$k" ]] && skip=1; done
@@ -68,7 +68,7 @@ done
 
 echo "==> 让 Finder / 聚焦 / 启动台刷新图标缓存"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -f "$APP_DIR/Dockolate.app" "$APP_DIR/DockolateHub.app" >/dev/null 2>&1 || true
+  -f "$APP_DIR/Dockolate.app" >/dev/null 2>&1 || true
 killall Dock 2>/dev/null || true
 
 echo
@@ -76,7 +76,7 @@ echo "==> 结果"
 ls -ld "$APP_DIR"/*Dockolate* 2>/dev/null | sed 's/^/   /'
 echo
 if [[ $FAILED -eq 0 ]]; then
-  echo "✅ 清理完成。真身只剩 Dockolate.app / DockolateHub.app，旧的都在废纸篓（可还原）。"
+  echo "✅ 清理完成。真身只剩 Dockolate.app（DockolateHub 已并入 Dockolate），旧的都在废纸篓（可还原）。"
 else
   echo "⚠ 有包没挪走，见上。"
 fi

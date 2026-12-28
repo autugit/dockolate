@@ -28,7 +28,9 @@ final class MemoryReservoirView: NSView {
         let mappedGiB: Double
         /// 权重体积 ⇒ 未载入 = weight − resident − mapped（池外小箱）
         let weightGiB: Double
-        let color: NSColor           // 状态色（与管理器方块同一套）
+        let color: NSColor           // 类型色（PoolColors.model(category)，与蓄水池/条带同源）
+        /// G354：模型类型符号（SF Symbol 名）——收起态条带的模型色块上画它（ModelVisuals.symbol(category)）
+        var icon: String? = nil
     }
 
     // ---- 输入 ----
@@ -53,12 +55,12 @@ final class MemoryReservoirView: NSView {
     private let legendBoxGap: CGFloat = 12
 
     // ---- 配色（差异要一眼分得开） ----
-    private let cReserve  = NSColor(calibratedRed: 0.22, green: 0.24, blue: 0.30, alpha: 1)  // 预留：近黑蓝
-    private let cCompress = NSColor(calibratedRed: 0.62, green: 0.50, blue: 0.88, alpha: 1)  // 压缩：紫
-    private let cKernel   = NSColor(calibratedRed: 0.78, green: 0.45, blue: 0.28, alpha: 1)  // 系统内核：砖红
-    private let cApp      = NSColor(calibratedRed: 0.52, green: 0.58, blue: 0.64, alpha: 1)  // 应用与其他：蓝灰
-    private let cFree     = NSColor(calibratedRed: 0.30, green: 0.80, blue: 0.42, alpha: 1)  // 空闲：绿（用户令）
-    private let cMapped   = NSColor(calibratedRed: 0.26, green: 0.52, blue: 0.86, alpha: 0.26) // 映射权重：可回收
+    private let cReserve  = PoolColors.reserve     // 预留：近黑蓝
+    private let cCompress = PoolColors.compressed  // 压缩：紫
+    private let cKernel   = PoolColors.kernel      // 系统内核：砖红
+    private let cApp      = PoolColors.apps        // 应用与其他：蓝灰
+    private let cFree     = PoolColors.free                           // 空闲：灰（2026-12-27 用户令：绿色太扎眼）
+    private let cMapped   = PoolColors.mapped     // 映射权重：可回收
     private let cOverflow = NSColor(calibratedRed: 0.92, green: 0.26, blue: 0.24, alpha: 1)  // 溢出：红＝警告
     private let cWall     = NSColor(calibratedWhite: 0.70, alpha: 1)
     private let inkDark   = NSColor(calibratedWhite: 0.10, alpha: 1)
@@ -100,18 +102,12 @@ final class MemoryReservoirView: NSView {
     private func layers() -> LayerSums {
         let modelSum = slots.reduce(0) { $0 + $1.residentGiB }
         let mappedSum = slots.reduce(0) { $0 + $1.mappedGiB }
-        let remainder = max(0, usedGiB - modelSum)
-        let wSystem = max(0, wiredGiB)
-        let wOther = max(0, usedGiB - compressedGiB - wiredGiB)
-        let wComp = max(0, compressedGiB)
-        let wSum = wSystem + wOther + wComp
-        let system = wSum > 0.01 ? remainder * wSystem / wSum : remainder
-        let other = wSum > 0.01 ? remainder * wOther / wSum : 0
-        let compressed = wSum > 0.01 ? remainder * wComp / wSum : 0
-        let sediment = reserveGiB + system + other + compressed
+        let sp = PoolColors.split(usedGiB: usedGiB, modelSum: modelSum,
+                                  wiredGiB: wiredGiB, compressedGiB: compressedGiB)
+        let sediment = reserveGiB + sp.system + sp.apps + sp.compressed
         let free = max(0, totalGiB - sediment - modelSum - mappedSum)
-        return LayerSums(modelSum: modelSum, mappedSum: mappedSum, system: system,
-                         other: other, compressed: compressed, sediment: sediment, free: free)
+        return LayerSums(modelSum: modelSum, mappedSum: mappedSum, system: sp.system,
+                         other: sp.apps, compressed: sp.compressed, sediment: sediment, free: free)
     }
 
     // ---------- 高度 / 阈值 ----------
@@ -439,12 +435,13 @@ final class MemoryReservoirView: NSView {
         b.fill.setFill()
         p.fill()
         if b.kind == .free {
-            NSColor(calibratedRed: 0.16, green: 0.55, blue: 0.27, alpha: 0.85).setStroke()
+            PoolColors.freeStroke.setStroke()
             p.lineWidth = 0.8
             p.stroke()
         }
         guard allowLabel, b.rect.height >= labelMinHeight else { return }
-        drawLabel(b.name, in: b.rect, color: Self.blockInk(on: b.fill))
+        drawLabel(b.name, in: b.rect,
+                  color: b.kind == .free ? PoolColors.freeInk : Self.blockInk(on: b.fill))
     }
 
     private func drawOffBox(_ L: Layout) {
@@ -730,5 +727,78 @@ final class MemoryReservoirView: NSView {
     private func drawRight(_ s: String, x: CGFloat, y: CGFloat, width: CGFloat,
                            color: NSColor, size: CGFloat, bold: Bool) {
         drawLeft(s, x: x, y: y, color: color, size: size, bold: bold, width: width, align: .right)
+    }
+}
+
+/// 蓄水池 / 池条带配色唯一口径（2026-12-27 用户令）：
+/// · 剩余（空闲）＝灰；池内「空闲」块文字用深色（灰底白字读不出）。
+/// · 模型＝按**模型类型**分色（沿用类型视觉 ModelVisuals.color，压暗 22% 让白字可读）。
+enum PoolColors {
+    // G361（2026-12-27 用户令）：空闲灰压深一档（0.80→0.72）——弧段图标统一白色后，白图标在灰段上仍读得清
+    static let free = NSColor(calibratedWhite: 0.72, alpha: 1)
+    static let freeStroke = NSColor(calibratedWhite: 0.62, alpha: 1)
+    static let freeInk = NSColor(calibratedWhite: 0.20, alpha: 1)
+    static let kernel = NSColor(calibratedRed: 0.78, green: 0.45, blue: 0.28, alpha: 1)    // 系统内核：砖红
+    static let apps = NSColor(calibratedRed: 0.52, green: 0.58, blue: 0.64, alpha: 1)      // 应用与其他：蓝灰
+    static let compressed = NSColor(calibratedRed: 0.62, green: 0.50, blue: 0.88, alpha: 1) // 压缩：紫
+    static let reserve = NSColor(calibratedRed: 0.22, green: 0.24, blue: 0.30, alpha: 1)   // 预留：近黑蓝
+
+    static func model(_ c: ModelCategory) -> NSColor {
+        let base = ModelVisuals.color(c)
+        return base.blended(withFraction: 0.22, of: .black) ?? base
+    }
+
+    /// 已用内存里模型驻留以外的部分三分：系统内核 / 应用与其他 / 压缩。
+    /// 口径与竖版蓄水池 `layers()` 同一公式：按 wired / (used−压缩−wired) / 压缩 的权重分摊 `used − Σ模型`。
+    static func split(usedGiB: Double, modelSum: Double, wiredGiB: Double, compressedGiB: Double)
+        -> (system: Double, apps: Double, compressed: Double) {
+        let remainder = max(0, usedGiB - modelSum)
+        let wSystem = max(0, wiredGiB)
+        let wOther = max(0, usedGiB - compressedGiB - wiredGiB)
+        let wComp = max(0, compressedGiB)
+        let wSum = wSystem + wOther + wComp
+        if wSum > 0.01 {
+            return (remainder * wSystem / wSum, remainder * wOther / wSum, remainder * wComp / wSum)
+        }
+        return (remainder, 0, 0)
+    }
+
+    // ---- 收起态（仪表盘）池条带（G353 · 2026-12-27 用户令）----
+    static let mapped = NSColor(calibratedRed: 0.26, green: 0.52, blue: 0.86, alpha: 0.45)   // 映射（可回收）：同竖版蓄水池
+    struct BandSeg { let value: Double; let color: NSColor; let icon: String?; let tip: String; let key: String }
+
+    /// 池条带口径：左→右 = 展开态竖版蓄水池「自下而上」的镜像：
+    /// 预留 → 压缩 → 系统内核 → 应用与其他 → 模型（逐槽）→ 映射（可回收）→ 空闲 → 溢出（红，超容时）。
+    /// 数据口径同 `layers()`：split 三分 used−Σ模型；空闲 = 总 − 实占；返回 (段, 分母, 溢出)。
+    static func bandSegments(totalGB: Double, usedGB: Double, reserveGB: Double,
+                             wiredGB: Double, compressedGB: Double,
+                             models: [(name: String, resident: Double, mapped: Double, color: NSColor, icon: String?)])
+        -> (segments: [BandSeg], denominator: Double, overflowGB: Double) {
+        let modelSum = models.reduce(0) { $0 + max(0, $1.resident) }
+        let mappedSum = models.reduce(0) { $0 + max(0, $1.mapped) }
+        let sp = split(usedGiB: usedGB, modelSum: modelSum, wiredGiB: wiredGB, compressedGiB: compressedGB)
+        var segs: [BandSeg] = []
+        func add(_ v: Double, _ c: NSColor, _ icon: String, _ tip: String, _ key: String) {
+            if v > 0.02 { segs.append(BandSeg(value: v, color: c, icon: icon, tip: tip, key: key)) }
+        }
+        // key＝稳定身份（G355）：悬停小窗靠 key 跨刷新认出「还是同一段」
+        add(reserveGB, reserve, "lock.fill", String(format: "预留 %.0f GB（不可用）", reserveGB), "reserve")
+        add(sp.compressed, compressed, "arrow.down.right.and.arrow.up.left", String(format: "压缩 %.1f GB", sp.compressed), "compressed")
+        add(sp.system, kernel, "memorychip", String(format: "系统内核 %.1f GB", sp.system), "kernel")
+        add(sp.apps, apps, "square.grid.2x2.fill", String(format: "应用与其他 %.1f GB", sp.apps), "apps")
+        for m in models where m.resident > 0.02 {
+            segs.append(BandSeg(value: m.resident, color: m.color, icon: m.icon ?? "cube",
+                                tip: String(format: "%@ · 驻留 %.1f GB", m.name, m.resident),
+                                key: "model:" + m.name))
+        }
+        add(mappedSum, mapped, "arrow.triangle.2.circlepath", String(format: "映射（可回收）%.1f GB", mappedSum), "mapped")
+        let solids = reserveGB + sp.compressed + sp.system + sp.apps + modelSum + mappedSum
+        let over = max(0, solids - totalGB)
+        add(max(0, totalGB - solids), free, "square.dashed", String(format: "池内空闲 %.1f GB", max(0, totalGB - solids)), "free")
+        if over > 0.02 {
+            segs.append(BandSeg(value: over, color: DS.red, icon: "exclamationmark.triangle.fill",
+                                tip: String(format: "溢出 %.1f GB（超出物理内存）", over), key: "overflow"))
+        }
+        return (segs, max(totalGB, solids), over)
     }
 }

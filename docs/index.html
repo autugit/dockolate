@@ -141,10 +141,10 @@ Colour climbs blue → green → yellow → red as a level rises; the icon repai
 
 <h2><span class="n">03</span>Install</h2>
 <pre><code>git clone https://github.com/autugit/dockolate.git &amp;&amp; cd dockolate
-./install.sh          # build → ~/Applications → LaunchAgent (login item + auto-restart)</code></pre>
+./build.sh && bash tools/install-system.command   # build → in-place incremental update of /Applications/Dockolate.app → LaunchAgents</code></pre>
 <p class="note">Or take the <a href="https://github.com/autugit/dockolate/releases/latest">prebuilt release</a>. The app is ad-hoc signed, not notarized: first launch needs
 right-click → Open, or <code>xattr -d com.apple.quarantine /path/to/Dockolate.app</code>.
-Build-only is <code>./build.sh</code>; uninstall is <code>./uninstall.sh</code>. Requires macOS 13+ and the Xcode command line tools.
+Build-only is <code>./build.sh</code>; uninstall is <code>bash tools/uninstall-system.command</code>. Requires macOS 13+ and the Xcode command line tools.
 The build targets Apple Silicon — for Intel, change one target in <code>build.sh</code> to <code>x86_64-apple-macosx13.0</code>.</p>
 
 <h2><span class="n">04</span>Supported local engines</h2>

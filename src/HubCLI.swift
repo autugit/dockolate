@@ -113,7 +113,7 @@ enum HubCLI {
 
     private static func models(port: Int, asJSON: Bool) -> Int32 {
         guard let (status, data) = getJSON(port: port, path: "/v1/models") else {
-            FileHandle.standardError.write(Data("hub 不可达（端口 \(port)）。先起：DockolateHub --serve\n".utf8))
+            FileHandle.standardError.write(Data("hub 不可达（端口 \(port)）。先起：Dockolate --serve\n".utf8))
             return 3
         }
         if asJSON {

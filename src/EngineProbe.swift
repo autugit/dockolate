@@ -192,6 +192,77 @@ enum LocalHTTP {
 }
 
 // ============================================================
+// MARK: - 进程树纯逻辑（全量 pid→ppid；自检可注入合成表）
+// ============================================================
+// 组合引擎是「外层监听服务 → 包装脚本 → 内层推理进程」的多层结构。
+// 树关系必须用**全量** pid→ppid 建（不是只看过滤后的进程表），中间夹着的
+// 包装脚本 / sleep / 解释器壳才不会断链；后代的活动、内存、端口归并都靠它。
+
+enum EngineTree {
+    /// root 的整棵树（含 root）：BFS，带访问集合防环，最多 limit 个 pid。
+    static func pids(root: pid_t, ppid: [pid_t: pid_t], limit: Int = 128) -> [pid_t] {
+        var children: [pid_t: [pid_t]] = [:]
+        for (child, par) in ppid where par > 0 && par != child {
+            children[par, default: []].append(child)
+        }
+        var out: [pid_t] = [root]
+        var seen: Set<pid_t> = [root]
+        var i = 0
+        while i < out.count, out.count < limit {
+            for c in children[out[i]] ?? [] where !seen.contains(c) {
+                seen.insert(c)
+                out.append(c)
+                if out.count >= limit { break }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    /// 内层子引擎端口：holder 的祖先里还有另一个端口 holder ⇒ 该端口已随外层整棵树认领，
+    /// 归并进外层那一行，不另起独立行/待确认行。与端口号大小、扫描顺序无关（只看树归属）。
+    static func innerPorts(holderByPort: [Int: pid_t], ppid: [pid_t: pid_t], limit: Int = 64) -> Set<Int> {
+        let holders = Set(holderByPort.values)
+        var out: Set<Int> = []
+        for (port, pid) in holderByPort {
+            var cur = pid
+            var hops = 0
+            while hops < limit, let par = ppid[cur], par > 0, par != cur {
+                if holders.contains(par) { out.insert(port); break }
+                cur = par
+                hops += 1
+            }
+        }
+        return out
+    }
+
+    /// 整棵树里任一 pid 在活动窗口内算过 ⇒ 在运行（外层壳不一定有计算量，算力常在后代）。
+    static func running(root: pid_t, ppid: [pid_t: pid_t], lastActive: [pid_t: Date],
+                        now: Date, window: TimeInterval) -> Bool {
+        for pid in pids(root: root, ppid: ppid) {
+            if let t = lastActive[pid], now.timeIntervalSince(t) <= window { return true }
+        }
+        return false
+    }
+
+    /// 本拍活动 pid：CPU 或 GPU 时间增量 ≥ 阈值。prev 没有该 pid ⇒ 首拍只建基准（不判 active）。
+    static func active(curCPU: [pid_t: UInt64], curGPU: [pid_t: Int],
+                       prevCPU: [pid_t: UInt64], prevGPU: [pid_t: Int],
+                       threshold: TimeInterval) -> Set<pid_t> {
+        var out: Set<pid_t> = []
+        for (pid, cur) in curCPU {
+            guard let oldCPU = prevCPU[pid] else { continue }
+            let g = curGPU[pid] ?? 0
+            let oldGPU = prevGPU[pid] ?? g
+            let dCPU = Double(cur >= oldCPU ? cur - oldCPU : 0) / 1_000_000_000
+            let dGPU = Double(max(0, g - oldGPU)) / 1_000_000_000
+            if dCPU >= threshold || dGPU >= threshold { out.insert(pid) }
+        }
+        return out
+    }
+}
+
+// ============================================================
 // MARK: - 引擎探测
 // ============================================================
 
@@ -634,6 +705,36 @@ final class EngineWatcher {
             + (count > 0 ? 1 : 0) + (selfName ? 1 : 0)
     }
 
+    // ---------- G275：同模型别名去重 ----------
+    // Splash 的 /v1/models 会同时回 `local/X` 与 `X`（同一模型的两个叫法，前者是命名空间别名）。
+    // 不去重的话首页「本机 AI 模型」出现两行一模一样（displayModelName 把两条都映射成同一策略名）。
+    // 规则：normName 相同，或仅差一层 `local/` 命名空间前缀 ⇒ 同一模型；
+    // 优先保留不带前缀那条，都有 / 都没有前缀时保留先出现的。unloaded 列表不去重（未加载是另一回事）。
+
+    /// 别名键：normName 去掉开头的 `local` 命名空间（`local/X` 与 `X` 得到同一个键）
+    func aliasDedupeKey(_ name: String) -> String {
+        let n = normName(name)
+        return n.hasPrefix("local") ? String(n.dropFirst("local".count)) : n
+    }
+
+    /// 按别名键去重（保序）：同键多条时优先保留不带 `local/` 前缀的那条
+    func dedupeModelAliases(_ names: [String]) -> [String] {
+        var out: [String] = []
+        var idxByKey: [String: Int] = [:]
+        for name in names {
+            let k = aliasDedupeKey(name)
+            if let i = idxByKey[k] {
+                let keptHasPrefix = out[i].lowercased().hasPrefix("local/")
+                let curHasPrefix = name.lowercased().hasPrefix("local/")
+                if !curHasPrefix && keptHasPrefix { out[i] = name }
+                continue
+            }
+            idxByKey[k] = out.count
+            out.append(name)
+        }
+        return out
+    }
+
     /// 把每个接口的响应都解析成候选（不做取舍）。**空数组一律 0 分**：
     /// 它只能证明「这个接口此刻没东西」，不能证明「没有模型」（R2 的基础）。
     func collectCandidates(port: Int, auth: [String: String]) -> [ProbeCandidate] {
@@ -754,6 +855,27 @@ final class EngineWatcher {
         for c in cands where best == nil || c.score > best!.score { best = c }
         guard let pick = best else { return nil }
 
+        // G275：同模型别名去重 —— Splash 的 /v1/models 同时回 `local/X` 与 `X`，
+        // 不去重首页就出两行一样的。loaded / loading / failed / reported 用同一套键去重；
+        // resident 的键也对齐到保留名（同进程合计字节，取哪条都行，别崩）。
+        let dedLoaded = dedupeModelAliases(pick.loaded)
+        let dedLoading = dedupeModelAliases(pick.loading)
+        let dedFailed = dedupeModelAliases(pick.failed)
+        var dedReported: [String: String] = [:]
+        for name in dedupeModelAliases(Array(pick.reported.keys)) {
+            if let raw = pick.reported[name] { dedReported[name] = raw }
+        }
+        var dedResident: [String: Int64] = [:]
+        let allKept = dedLoaded + dedLoading + dedFailed + Array(dedReported.keys)
+        for (name, bytes) in pick.resident {
+            let k = aliasDedupeKey(name)
+            if let kept = allKept.first(where: { aliasDedupeKey($0) == k }) {
+                if dedResident[kept] == nil { dedResident[kept] = bytes }
+            } else {
+                dedResident[name] = bytes
+            }
+        }
+
         // R2：任何一个「没在跑什么」的结论，都要两条**互相独立**的负面证据。
         // 实测：fd 权重句柄不可靠（按需加载、用完释放的引擎加载完一个 sizeof 都不留），
         // 所以否定判据只用两条协议级证据，不用 fd。
@@ -773,14 +895,14 @@ final class EngineWatcher {
             negatives.append("Ollama / LM Studio 接口均无应答")
         }
 
-        let nothingRunning = pick.loaded.isEmpty && pick.loading.isEmpty
-            && pick.failed.isEmpty && pick.reported.isEmpty
+        let nothingRunning = dedLoaded.isEmpty && dedLoading.isEmpty
+            && dedFailed.isEmpty && dedReported.isEmpty
         // 证据不足时不下「没有加载模型」的结论，改成「待确认」并把看到的证据写出来。
         let uncertain = nothingRunning && negatives.count < 2
 
-        var hit = EngineHit(kind: hint, port: port, loaded: pick.loaded, unloaded: pick.unloaded,
-                            resident: pick.resident, loading: pick.loading, failed: pick.failed)
-        hit.reported = pick.reported
+        var hit = EngineHit(kind: hint, port: port, loaded: dedLoaded, unloaded: pick.unloaded,
+                            resident: dedResident, loading: dedLoading, failed: dedFailed)
+        hit.reported = dedReported
         hit.adapter = pick.adapter
         hit.score = pick.score
         hit.uncertain = uncertain
@@ -803,6 +925,15 @@ final class EngineWatcher {
                                   Int32(pids.count * MemoryLayout<pid_t>.stride))
         let count = max(0, Int(bytes) / MemoryLayout<pid_t>.stride)
         let selfPid = getpid()
+        // 完整进程树：对全量 PID 建 pid→ppid（不是只对过滤进 procs 的进程建）。
+        // 组合引擎的中间层（包装脚本 / sleep / 解释器壳）不在 procs 里，只看 procs 会在那里断链。
+        var fullPpid: [pid_t: pid_t] = [:]
+        for i in 0..<count {
+            let pid = pids[i]
+            guard pid > 0, pid != selfPid else { continue }
+            let par = ppidOf(pid)
+            if par > 0 { fullPpid[pid] = par }
+        }
         for i in 0..<count {
             let pid = pids[i]
             guard pid > 0, pid != selfPid else { continue }
@@ -821,7 +952,7 @@ final class EngineWatcher {
 
             let argv = argvOf(pid)
             let ports = listeningPorts(pid)
-            let ppid = ppidOf(pid)
+            let ppid = fullPpid[pid] ?? 0
             var kind = classify(name: pname, path: ppath, argv: argv)
             if kind == nil, let p0 = ports.first, let hint = EngineWatcher.knownEngines[p0],
                interpreters.contains(where: { pname.lowercased().hasPrefix($0) }) {
@@ -850,44 +981,38 @@ final class EngineWatcher {
             }
         }
 
-        // 4.2 活动判定（CPU 或 GPU 时间在涨 ⇒ 正在算）
+        // 4.2 活动判定（CPU 或 GPU 时间在涨 ⇒ 正在算）—— 看完整进程树：
+        // 外层 holder 的每个后代（含不在 procs 里的包装脚本、内层推理进程）都要采 CPU/GPU，
+        // 「外层监听 + 内层推理」的组合引擎才不会因为只看外层壳而永远判成挂载待机。
         let gpu = readGPUClientTimes()?.byPid ?? [:]
-        var activeNow: Set<pid_t> = []
+        var activityPids = Set(procs.map { $0.pid })
         for p in procs {
-            let g = gpu[p.pid]?.t ?? 0
-            defer { prevCPU[p.pid] = p.cpuNs; prevGPU[p.pid] = g }
-            guard let oldCPU = prevCPU[p.pid] else { continue }   // 首拍只建基准
-            let oldGPU = prevGPU[p.pid] ?? g
-            let dCPU = Double(p.cpuNs >= oldCPU ? p.cpuNs - oldCPU : 0) / 1_000_000_000
-            let dGPU = Double(max(0, g - oldGPU)) / 1_000_000_000
-            if dCPU >= activeThreshold || dGPU >= activeThreshold { activeNow.insert(p.pid) }
+            for d in EngineTree.pids(root: p.pid, ppid: fullPpid) { activityPids.insert(d) }
         }
+        var curCPU: [pid_t: UInt64] = [:]
+        var curGPU: [pid_t: Int] = [:]
+        for pid in activityPids {
+            if let ru = rusageOf(pid) { curCPU[pid] = ru.cpuNs }
+            curGPU[pid] = gpu[pid]?.t ?? 0
+        }
+        let activeNow = EngineTree.active(curCPU: curCPU, curGPU: curGPU,
+                                          prevCPU: prevCPU, prevGPU: prevGPU,
+                                          threshold: activeThreshold)   // 首拍只建基准
+        prevCPU = curCPU
+        prevGPU = curGPU
         for pid in activeNow { lastActive[pid] = now }
-        let alive = Set(procs.map { $0.pid })
+        let alive = activityPids
         for pid in lastActive.keys.filter({ !alive.contains($0) }) { lastActive[pid] = nil }
-        for pid in Set(prevCPU.keys).subtracting(alive) { prevCPU[pid] = nil; prevGPU[pid] = nil }
 
         func isRunning(_ pid: pid_t) -> Bool {
             guard let t = lastActive[pid] else { return false }
             return now.timeIntervalSince(t) <= activeWindow
         }
 
-        // 4.2b 进程树索引：引擎可能是「父进程监听端口、子进程跑推理」的双层结构（Splash 1.4 就是）。
-        //      按端口取到的 holder 只是空壳，内存与计算都在子进程里 ⇒ 整棵树一起算。
-        var ppidMap: [pid_t: pid_t] = [:]
-        var childrenOf: [pid_t: [pid_t]] = [:]
-        for p in procs {
-            ppidMap[p.pid] = p.ppid
-            if p.ppid > 0 { childrenOf[p.ppid, default: []].append(p.pid) }
-        }
+        // 4.2b 进程树索引：走 4.1 建好的**完整** pid 树（中间夹包装脚本 / sleep / 解释器壳也不断链）。
+        //      按端口取到的 holder 可能只是外层壳，内存与计算都在后代里 ⇒ 整棵树一起算。
         func treePids(_ pid: pid_t) -> [pid_t] {
-            var out: [pid_t] = [pid]
-            var i = 0
-            while i < out.count, out.count < 64 {
-                out.append(contentsOf: childrenOf[out[i]] ?? [])
-                i += 1
-            }
-            return out
+            EngineTree.pids(root: pid, ppid: fullPpid)
         }
         func procMem(_ pid: pid_t) -> UInt64 {
             if let p = procs.first(where: { $0.pid == pid }) { return p.memBytes }
@@ -897,7 +1022,8 @@ final class EngineWatcher {
             treePids(pid).reduce(0) { $0 + procMem($1) }
         }
         func treeRunning(_ pid: pid_t) -> Bool {
-            treePids(pid).contains { isRunning($0) }
+            EngineTree.running(root: pid, ppid: fullPpid, lastActive: lastActive,
+                               now: now, window: activeWindow)
         }
 
         // 4.3 端口探测（进程端口 ∪ 已知端口表 ∪ 用户自定义端口）
@@ -907,12 +1033,22 @@ final class EngineWatcher {
         if !portsOnly { for p in procs { portsToScan.formUnion(p.ports) } }
         snap.scannedPorts = portsToScan.sorted()
 
+        // 内层子引擎端口归并：先按完整进程树定归属（不依赖端口升序先扫到外层）。
+        // 外层服务已认领整棵树时，其后代监听的内层端口只并入外层一次，不再单独探测/另起「待确认」行；
+        // 没有祖先 holder 的直达引擎端口（独立引擎）照常探测。
+        var holderByPort: [Int: pid_t] = [:]
+        for p in procs {
+            for port in p.ports where holderByPort[port] == nil { holderByPort[port] = p.pid }
+        }
+        let innerPorts = EngineTree.innerPorts(holderByPort: holderByPort, ppid: fullPpid)
+
         var hits: [EngineHit] = []
         // 端口 → 进程识别出来的引擎名：端口不在兜底表里、但进程认得（自定义端口很常见）时，
         // 用进程名给引擎起名，别一律叫「本地模型服务」。
         var kindByPort: [Int: String] = [:]
         for p in procs { for port in p.ports where kindByPort[port] == nil { kindByPort[port] = p.kind } }
         for port in snap.scannedPorts {
+            guard !innerPorts.contains(port) else { continue }   // 内层端口：已并入外层整棵树，不另起行
             guard LocalHTTP.connectable(port: port) else { continue }
             let hint = kindByPort[port] ?? adapters.ports[port]
                 ?? EngineWatcher.knownEngines[port] ?? "本地模型服务"
@@ -938,10 +1074,11 @@ final class EngineWatcher {
         var pidUse: [pid_t: Int] = [:]
 
         /// 该进程的祖先是否已被某个端口行认领（内存/活动已在那一行算过，不要再列一遍）
+        /// 祖先走**完整** pid 树，中间夹着包装脚本也不断链。
         func underClaimed(_ pid: pid_t) -> Bool {
             var cur = pid, hops = 0
             while hops < 32 {
-                guard let par = ppidMap[cur], par > 0 else { return false }
+                guard let par = fullPpid[cur], par > 0 else { return false }
                 if claimed.contains(par) { return true }
                 cur = par
                 hops += 1

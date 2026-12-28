@@ -38,6 +38,16 @@ func prettyUptime(_ seconds: TimeInterval) -> String {
     return "\(m) 分 \(s % 60) 秒"
 }
 
+/// 卡片用的紧凑时长（累计运行时间用）：`3时12分` / `5天4时` / `42分` / `12秒`
+func shortUptime(_ seconds: TimeInterval) -> String {
+    let s = Int(max(0, seconds))
+    if s < 60 { return "\(s)秒" }
+    let m = s / 60, h = m / 60, d = h / 24
+    if d > 0 { return "\(d)天\(h % 24)时" }
+    if h > 0 { return "\(h)时\(m % 60)分" }
+    return "\(m)分"
+}
+
 // ============================================================
 // MARK: - 指标模型
 // ============================================================
@@ -54,6 +64,14 @@ struct RuntimeMetric {
     /// 来自引擎 /metrics 的 `live.decode_tok_s`（包装层逐 token 计数）。
     /// nil 或 0 = 最近 3 秒没有生成（空闲时界面回落到最近一次请求的 decode 速度）。
     var liveDecodeTokS: Double? = nil
+    /// 瞬时 prefill 速度（2026-12-27 用户令：prefill 也按全体合计口径）：JSON /metrics 的
+    /// `live.prefill_tok_s` —— 引擎给的是**全体并发合计**（多路时就是各路之和）；0/缺失 ⇒ nil。
+    /// （4bit Splash 直连不走这里：由 ④ 的 SplashPrefillSampler 写 windowPrefillTokS，同为全体合计。）
+    var livePrefillTokS: Double? = nil
+    /// 当前并发数（引擎自报在途请求数，prefill+decode）：DESIGN §3.38 · 2026-12-23 用户令。
+    /// 只有 >1 才显示（`concurrencyText`）；nil / 0 / 1 ⇒ 不显示。来源：Strata `live.running`、
+    /// Splash `/status.active_requests` 条数。
+    var liveConcurrency: Int? = nil
     /// 最近一次请求的 prefill 速度（DESIGN §3.35 · 2026-12-18 用户令）：运行时行的「瞬时」主值。
     /// 取逐次记录里最近一条有新增输入（过 PrefillSample 门槛）的 prompt_read ÷ prompt_ms。
     /// 日志 / Prometheus 这类没有逐次记录的引擎保持 nil（界面回落它们的唯一读数）。
@@ -94,14 +112,22 @@ extension RuntimeMetric {
     /// 只用累计读数的引擎（日志 / Prometheus）没有逐次记录，回落到窗口 / 累计位
     /// （它们在 `source` / `prefillLabel` 里已如实写明「自本次加载」）。
     var displayPrefillTokS: Double? {
-        recentPrefillTokS ?? windowPrefillTokS ?? prefillTokS
+        livePrefillTokS ?? recentPrefillTokS ?? windowPrefillTokS ?? prefillTokS
     }
 
-    /// 运行时行的 decode 主读数（瞬时）：最近 3 秒实际生成速度（`live.decode_tok_s`）> 0 时用它；
-    /// 空闲（0）或引擎不提供时回落到最近一次请求的 decode 速度；再没有就回落窗口 / 累计读数。
+    /// 运行时行的 decode 主读数（瞬时）：最近窗口实际生成的总速度（`liveDecodeTokS` > 0 时用它）——
+    /// 多路并发时是**所有并发生成的速度之和**（DESIGN §3.37），⛔ 不是某一路的速度；
+    /// 空闲（0）或引擎不提供时回落到最近一次（聚合）速度；再没有就回落窗口 / 累计读数。
     var displayDecodeTokS: Double? {
         if let lv = liveDecodeTokS, lv > 0 { return lv }
         return recentDecodeTokS ?? windowDecodeTokS ?? decodeTokS
+    }
+
+    /// 当前并发数的显示文案：**只有 >1 才给**（DESIGN §3.38 · 2026-12-23 用户令：
+    /// 「如果没有并发，只有一个会话则不显示」）。⛔ 不显示「并发 1 路 / 并发 0」。
+    var concurrencyText: String? {
+        guard let n = liveConcurrency, n > 1 else { return nil }
+        return "并发 \(n) 路"
     }
 }
 
@@ -541,11 +567,25 @@ enum JSONMetrics {
             }
         }
         if let live = obj["live"] as? [String: Any] {
-            // 瞬时解码速度（DESIGN §3.35 · 2026-12-07）：最近 3 秒实际生成的 token/秒。
-            // 引擎侧逐 token 计数（包装层包裹 _bump_emit_stat）；0.0 = 最近 3 秒无生成
-            // （界面只显示窗口值）。字段缺失（旧引擎 / hook 降级）⇒ 保持 nil。
-            if let dv = (live["decode_tok_s"] as? NSNumber)?.doubleValue, dv >= 0 {
+            // 瞬时解码速度（DESIGN §3.35 / §3.37 · 2026-12-23）：最近窗口内**所有流合计**的生成速度。
+            //   · `decode_tok_s`：oMLX 包装层（逐 token 计数，全体合计）
+            //   · `tok_s`：Strata 引擎（最近 2 秒；并行请求时引擎自己就是各路速度之和）
+            // 0.0 = 窗口内无生成（界面回落）；字段缺失（旧引擎 / hook 降级）⇒ 保持 nil。
+            let liveDecode = (live["decode_tok_s"] as? NSNumber)?.doubleValue
+                ?? (live["tok_s"] as? NSNumber)?.doubleValue
+            if let dv = liveDecode, dv >= 0 {
                 out.liveDecodeTokS = dv
+            }
+            // 当前并发数（DESIGN §3.38 · 2026-12-23）：Strata `live.running` = 已受理在途请求数
+            // （prefill+decode；即 `live_reqs` 长度）。字段缺失（单请求模式 / 其他引擎）⇒ 保持 nil，不编。
+            if let run = (live["running"] as? NSNumber)?.intValue, run >= 0 {
+                out.liveConcurrency = run
+            }
+            // 瞬时 prefill 速度（2026-12-27 用户令：prefill 也按全体合计）：`prefill_tok_s` = 全体并发合计。
+            // 只有 >0 才收；缺失 / 0（没 prefill 或旧 wrapper）⇒ 保持 nil，走既有回落链。
+            if let pv = (live["prefill_tok_s"] as? NSNumber)?.doubleValue, pv > 0 {
+                out.livePrefillTokS = pv
+                out.prefillLabel = "当前（Splash 全体合计）"
             }
             if let mean = (live["prefill_tok_s_mean"] as? NSNumber)?.doubleValue, mean > 0,
                out.windowPrefillTokS == nil {
@@ -561,12 +601,202 @@ enum JSONMetrics {
 }
 
 // ============================================================
+// MARK: - Splash /status：当前并发数（在途请求）
+// ============================================================
+
+enum SplashStatus {
+    /// `/status` 的 `active_requests` 条数 = 当前在途请求数（prefill+decode）。
+    /// 读不到该字段 ⇒ nil（不编数）；0 = 空闲。
+    static func activeRequests(_ obj: [String: Any]) -> Int? {
+        guard let arr = obj["active_requests"] as? [[String: Any]] else { return nil }
+        return arr.count
+    }
+}
+
+// ============================================================
+// MARK: - Splash 聚合生成速度（并发时是各路之和）
+// ============================================================
+
+/// Splash `/metrics` 的 `splash_decode_output_tokens_total` 是**所有流合计**的累计输出 token。
+/// 两次采样差分 ÷ 墙钟 = 这个采样窗里全部并发生成的总速度（多路时就是各路之和），
+/// 而不是日志里某一条 `Done · … tok/s`（那只是那一路的速度，DESIGN §3.37）。
+final class SplashLiveSampler {
+    private var prev: (at: Date, tokens: Double)?
+    private var lastNonZero: (at: Date, rate: Double)?
+
+    /// 喂一次累计计数器读数。返回 nil = 还没有可用的前一样本（不编数）；0 = 这段窗口内没有生成。
+    func feed(tokens: Double, at: Date = Date()) -> Double? {
+        guard let p = prev else {
+            prev = (at, tokens)
+            return nil
+        }
+        let dt = at.timeIntervalSince(p.at)
+        guard dt >= 0.25 else { return nil }
+        prev = (at, tokens)
+        let rate: Double = tokens >= p.tokens ? (tokens - p.tokens) / dt : 0   // 回绕 / 引擎重启 ⇒ 0
+        if rate > 0.01 { lastNonZero = (at, rate) }
+        return rate
+    }
+
+    /// 最近一次非零的聚合速度（刚停下来那会儿用来回落显示；太旧的不算）
+    func recentRate(now: Date = Date(), maxAge: TimeInterval = 120) -> Double? {
+        guard let l = lastNonZero, now.timeIntervalSince(l.at) <= maxAge else { return nil }
+        return l.rate
+    }
+}
+
+/// Splash `/metrics` 的 `splash_prefill_input_tokens_total` / `splash_prefill_wall_milliseconds_total`
+/// 是**全体合计**的累计量；两次采样差分 ÷ 引擎实际 prefill 墙钟（Δwall_ms）＝这个采样窗里
+/// 全部并发 prefill 的合计速度（多路时就是各路之和）；空闲段（Δwall_ms ≤ 0）不给值。
+final class SplashPrefillSampler {
+    private var prev: (at: Date, tokens: Double, wallMs: Double)?
+    private var lastNonZero: (at: Date, rate: Double)?
+
+    /// nil = 首样本 或 这段没有 prefill；>0 = 本窗口全体合计 tok/s。
+    func feed(tokens: Double, wallMs: Double, at: Date = Date()) -> Double? {
+        guard let p = prev else {
+            prev = (at, tokens, wallMs)
+            return nil
+        }
+        prev = (at, tokens, wallMs)
+        let dTok = tokens - p.tokens
+        let dWall = wallMs - p.wallMs
+        guard dTok >= 0, dWall > 0 else { return nil }   // 回绕 / 重启 / 没 prefill
+        let rate = dTok / (dWall / 1000)
+        if rate > 0.01 { lastNonZero = (at, rate) }
+        return rate
+    }
+
+    /// 最近一次非零的合计 prefill 速度（刚停下来那会儿回落显示；太旧的不算）
+    func recentRate(now: Date = Date(), maxAge: TimeInterval = 120) -> Double? {
+        guard let l = lastNonZero, now.timeIntervalSince(l.at) <= maxAge else { return nil }
+        return l.rate
+    }
+}
+
+// ============================================================
+// MARK: - 模型累计统计（跨加载 / 跨重启持久化）
+// ============================================================
+//
+// 用户令（2026-12-23 · DESIGN §3.37）：模型管理的模型卡片上显示此模型的
+// 累计运行时间 · 累计访问次数 · 累计输入和输出量。
+// 引擎侧 totals 只覆盖「本次加载」，所以按增量累加并持久化：
+//   · runningSeconds ← 进程 uptime 增量（重启从新进程的 uptime 起算）
+//   · requests / tokensIn / tokensOut ← 引擎累计计数增量（计数回绕/重启归零时按新值起算）
+// 上次基准一起存盘 ⇒ 应用重启或模型重载都不会重复计数 / 丢账。
+// 旧版 `dk.usageCounts`（原先只用于排序的跨重启调用次数）首次迁移为累计访问次数：
+// 迁移条目第一次观测只建立基准，不把当前引擎计数再加一遍。
+
+struct LifetimeStats: Codable {
+    var runningSeconds: Double = 0
+    var requests: Int = 0
+    var tokensIn: Int = 0
+    var tokensOut: Int = 0
+    // 上次观测基准（持久化：应用重启后仍能算增量）
+    var lastUptime: Double = 0
+    var lastRequests: Int = 0
+    var lastTokensIn: Int = 0
+    var lastTokensOut: Int = 0
+    /// 迁移自旧 `dk.usageCounts`：第一次观测到的 requests 只当基准，不重复累加
+    var pendingRequestBaseline: Bool = false
+
+    /// 纯函数：用一次观测到的引擎读数推进累计值（自检直接喂合成读数）。
+    static func advanced(_ base: LifetimeStats, uptime: TimeInterval?,
+                         requests: Int?, tokensIn: Int?, tokensOut: Int?) -> LifetimeStats {
+        var s = base
+        // 新进程（本次 uptime 明显小于上次）⇒ 引擎侧计数一起归零
+        let restarted: Bool = {
+            guard let up = uptime else { return false }
+            return s.lastUptime > 0 && up + 1 < s.lastUptime
+        }()
+        if let up = uptime {
+            if restarted || s.lastUptime <= 0 { s.runningSeconds += max(0, up) }
+            else { s.runningSeconds += max(0, up - s.lastUptime) }
+            s.lastUptime = up
+        }
+        func addInt(_ cur: Int?, last: inout Int, total: inout Int) {
+            guard let cur = cur else { return }
+            if restarted || cur < last { total += max(0, cur) }
+            else { total += max(0, cur - last) }
+            last = cur
+        }
+        if let cur = requests {
+            if s.pendingRequestBaseline {
+                s.lastRequests = cur
+                s.pendingRequestBaseline = false
+            } else {
+                addInt(cur, last: &s.lastRequests, total: &s.requests)
+            }
+        }
+        addInt(tokensIn, last: &s.lastTokensIn, total: &s.tokensIn)
+        addInt(tokensOut, last: &s.lastTokensOut, total: &s.tokensOut)
+        return s
+    }
+}
+
+final class LifetimeStatsStore {
+    static let defaultsKey = "dk.lifetimeStats"
+    static let legacyUsageKey = "dk.usageCounts"
+    private var stats: [String: LifetimeStats]
+    private var dirty = false
+    private var lastPersistAt = Date.distantPast
+
+    /// 读盘（含旧 usageCounts 迁移）。纯读，不写。
+    static func loadAll(from defaults: UserDefaults = .standard) -> [String: LifetimeStats] {
+        if let data = defaults.data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode([String: LifetimeStats].self, from: data) {
+            return decoded
+        }
+        var out: [String: LifetimeStats] = [:]
+        if let legacy = defaults.dictionary(forKey: legacyUsageKey) as? [String: Int] {
+            for (id, n) in legacy where n > 0 {
+                var s = LifetimeStats()
+                s.requests = n
+                s.pendingRequestBaseline = true
+                out[id] = s
+            }
+        }
+        return out
+    }
+
+    init() { stats = Self.loadAll() }
+
+    func stats(for id: String) -> LifetimeStats? { stats[id] }
+
+    /// 用一次观测推进该模型的累计值，返回更新后的累计统计。
+    @discardableResult
+    func record(id: String, uptime: TimeInterval?, requests: Int? = nil,
+                tokensIn: Int? = nil, tokensOut: Int? = nil) -> LifetimeStats {
+        let updated = LifetimeStats.advanced(stats[id] ?? LifetimeStats(),
+                                             uptime: uptime, requests: requests,
+                                             tokensIn: tokensIn, tokensOut: tokensOut)
+        stats[id] = updated
+        dirty = true
+        return updated
+    }
+
+    /// 节流落盘（≥5 秒；force 时立刻写）
+    func persist(force: Bool = false) {
+        guard dirty else { return }
+        let now = Date()
+        if !force, now.timeIntervalSince(lastPersistAt) < 5 { return }
+        if let data = try? JSONEncoder().encode(stats) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+        dirty = false
+        lastPersistAt = now
+    }
+}
+
+// ============================================================
 // MARK: - 指标仓库（按端口/日志缓存，别每帧重读）
 // ============================================================
 
 final class MetricsStore {
     private var aggregators: [String: LogAggregator] = [:]
     private var promCache: [Int: (at: Date, values: [String: Double])] = [:]
+    private var splashSamplers: [Int: SplashLiveSampler] = [:]
+    private var splashPrefillSamplers: [Int: SplashPrefillSampler] = [:]
     private let media = MediaMetricsStore()
 
     static func profile(named name: String) -> LogSessionProfile? {
@@ -586,11 +816,29 @@ final class MetricsStore {
         return a
     }
 
+    private func splashSampler(port: Int) -> SplashLiveSampler {
+        if let s = splashSamplers[port] { return s }
+        let s = SplashLiveSampler()
+        splashSamplers[port] = s
+        return s
+    }
+
+    private func splashPrefillSampler(port: Int) -> SplashPrefillSampler {
+        if let s = splashPrefillSamplers[port] { return s }
+        let s = SplashPrefillSampler()
+        splashPrefillSamplers[port] = s
+        return s
+    }
+
     private func prometheus(port: Int) -> [String: Double]? {
         if let c = promCache[port], Date().timeIntervalSince(c.at) < 3 {
             return c.values.isEmpty ? nil : c.values
         }
-        guard let body = LocalHTTP.body(port: port, path: "/metrics", timeoutMs: 500, maxBytes: 256 * 1024) else {
+        // 带引擎鉴权头（engines.json apiKeys）：Splash `/metrics` 无 key 回 401
+        let headers = engineAuthHeaders(port: port, apiKeys: EngineKeys.load(),
+                                        env: ProcessInfo.processInfo.environment)
+        guard let body = LocalHTTP.body(port: port, path: "/metrics", timeoutMs: 500,
+                                        maxBytes: 256 * 1024, headers: headers) else {
             promCache[port] = (Date(), [:])
             return nil
         }
@@ -639,9 +887,12 @@ final class MetricsStore {
             // 瞬时解码速度（DESIGN §3.35 · 2026-12-07）：这里必须一起拷——
             // 只改 parse 不改汇总层 ⇒ 界面与 --mgmt-list 同时显示「—」（历史坑）。
             out.liveDecodeTokS = j.liveDecodeTokS
+            out.livePrefillTokS = j.livePrefillTokS
+            out.liveConcurrency = j.liveConcurrency
             // 最近一次请求的 prefill / decode 速度（2026-12-18 用户令）：同样要在汇总层一起拷。
             out.recentPrefillTokS = j.recentPrefillTokS
             out.recentDecodeTokS = j.recentDecodeTokS
+            if !j.prefillLabel.isEmpty { out.prefillLabel = j.prefillLabel }
             out.windowLabel = j.windowLabel
             out.windowRequests = j.windowRequests
             out.windowTokensIn = j.windowTokensIn
@@ -697,6 +948,42 @@ final class MetricsStore {
             out.source = "\((MetricsStore.profile(named: profileName)?.displayName) ?? "日志") · 自本次加载起"
         } else if !out.hasThroughput, let recipe = recipe, let logPath = recipe.log {
             out.note = "日志解析不可用（\(logPath)）"
+        }
+
+        // ④ Splash 实时聚合生成速度（DESIGN §3.37 · 2026-12-23 用户令）：
+        //    日志里每条 Done 行的 tok/s 只是**那一路**请求的速度；多路并发时要的是所有并发生成的
+        //    速度之和。Splash 的 /metrics 给全体累计输出 token（`splash_decode_output_tokens_total`），
+        //    两次采样差分 ÷ 墙钟 = 这个窗口里全部并发生成的总速度（与并发路数无关，天然是各路之和）。
+        if let recipe = recipe, recipe.metrics?.lowercased() == "splash", let port = row.port {
+            if let vals = prometheus(port: port),
+               let tokens = vals["splash_decode_output_tokens_total"] {
+                let sampler = splashSampler(port: port)
+                if let rate = sampler.feed(tokens: tokens) { out.liveDecodeTokS = rate }
+                if let recent = sampler.recentRate() { out.recentDecodeTokS = recent }
+            }
+            // ④ 扩展 · prefill 也取全体合计（2026-12-27 用户令）：
+            //   `splash_prefill_input_tokens_total` ÷ `splash_prefill_wall_milliseconds_total` 增量
+            //   = 引擎实际 prefill 墙钟上的全体合计速度（多路并发即各路之和）；空闲段不更新。
+            if let vals = prometheus(port: port),
+               let pTok = vals["splash_prefill_input_tokens_total"],
+               let pWall = vals["splash_prefill_wall_milliseconds_total"] {
+                let ps = splashPrefillSampler(port: port)
+                if let rate = ps.feed(tokens: pTok, wallMs: pWall) {
+                    out.windowPrefillTokS = rate
+                    out.prefillLabel = "Splash 全体合计（当前）"
+                } else if let recent = ps.recentRate() {
+                    out.windowPrefillTokS = recent
+                    out.prefillLabel = "Splash 全体合计（刚才）"
+                }
+            }
+            // 当前并发数（DESIGN §3.38 · 2026-12-23）：Splash `/status` 的 active_requests 条数
+            // （在途请求，含 prefill / decode）。要带引擎 key（无 key 回 401）⇒ 读不到就不显示，不编 0。
+            let headers = engineAuthHeaders(port: port, apiKeys: EngineKeys.load(),
+                                            env: ProcessInfo.processInfo.environment)
+            if let st = LocalHTTP.json(port: port, path: "/status", timeoutMs: 500,
+                                       headers: headers) as? [String: Any] {
+                out.liveConcurrency = SplashStatus.activeRequests(st)
+            }
         }
 
         if out.uptime == nil && !out.hasThroughput && out.source.isEmpty { return nil }

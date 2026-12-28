@@ -1,5 +1,5 @@
 // ============================================================
-// 供应商服务（`--serve`）：把 DockolateHub 变成那一个本地模型供应商
+// 供应商服务（`--serve`）：把 Dockolate（同一个 app 包里的中枢）变成那一个本地模型供应商
 // ============================================================
 //
 // 设计：docs/中枢供应商_设计v1.md
@@ -66,6 +66,8 @@ final class HubHTTPServer {
         var path: String
         var headers: [String: String]
         var body: Data
+        /// G286：对端 host（回环判定用）。nil = 拿不到 ⇒ isLoopback(nil)=false，从严按非回环处理。
+        var remote: String?
 
         func header(_ name: String) -> String? { headers[name.lowercased()] }
     }
@@ -75,10 +77,13 @@ final class HubHTTPServer {
         private let writeQueue = DispatchQueue(label: "io.github.autugit.dockolate.provider.resp")
         private var closed = false
         private(set) var status: Int?
+        /// G286 自检 spy：最近一次 json 响应（SelfTest 直接调 router 时读它断言状态码与错误体）
+        static var lastJSON: (code: Int, obj: [String: Any])?
 
         init(conn: NWConnection) { self.conn = conn }
 
         func json(_ code: Int, _ obj: Any, extra: [String: String] = [:]) {
+            if let o = obj as? [String: Any] { Self.lastJSON = (code, o) }
             let body = (try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]))
                 ?? Data("{}".utf8)
             var head = "HTTP/1.1 \(code) \(Self.reason(code))\r\n"
@@ -144,15 +149,29 @@ final class HubHTTPServer {
     typealias Handler = (Request, Response) -> Void
 
     private let port: UInt16
+    private let host: String
     private let handler: Handler
     private let acceptQueue = DispatchQueue(label: "io.github.autugit.dockolate.provider.accept", attributes: .concurrent)
     private let workQueue = DispatchQueue(label: "io.github.autugit.dockolate.provider.work", attributes: .concurrent)
     private var listener: NWListener?
     private let maxBody = 256 * 1024 * 1024      // 音频/长上下文：给足；超过就 413
 
-    init(port: UInt16, handler: @escaping Handler) {
+    init(port: UInt16, host: String = "127.0.0.1", handler: @escaping Handler) {
         self.port = port
+        self.host = host
         self.handler = handler
+    }
+
+    /// 被接受连接的对端 host（2026-12-23 实测：监听 0.0.0.0 时 conn.endpoint 给出对端真实地址）。
+    /// 拿不到 ⇒ nil ⇒ isLoopback(nil)=false，从严。
+    static func remoteHost(_ ep: NWEndpoint) -> String? {
+        guard case .hostPort(let host, _) = ep else { return nil }
+        switch host {
+        case .name(let s, _): return s
+        case .ipv4(let a): return String(describing: a)
+        case .ipv6(let a): return String(describing: a)
+        @unknown default: return nil
+        }
     }
 
     func start() throws {
@@ -162,12 +181,12 @@ final class HubHTTPServer {
         }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: p)
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host.name(host, nil), port: p)
         let l = try NWListener(using: params)
         l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
         l.stateUpdateHandler = { state in
             switch state {
-            case .ready: HubProviderLog.write("listener 就绪：127.0.0.1:\(self.port)")
+            case .ready: HubProviderLog.write("listener 就绪：\(self.host):\(self.port)")
             case .failed(let e): HubProviderLog.write("listener 失败：\(e)")
             default: break
             }
@@ -216,7 +235,8 @@ final class HubHTTPServer {
                 let have = buf.count - bodyStart
                 if have >= length {
                     let body = buf.subdata(in: bodyStart..<(bodyStart + length))
-                    let req = Request(method: method, path: path, headers: headers, body: body)
+                    let req = Request(method: method, path: path, headers: headers, body: body,
+                                       remote: Self.remoteHost(conn.endpoint))
                     let res = Response(conn: conn)
                     self.workQueue.async { self.handler(req, res) }
                     return
@@ -542,6 +562,8 @@ final class HubProviderRuntime {
     private let startedAt = Date()
     /// 实际监听端口（`--serve --port=` 可覆盖 registry，状态里要报真的那个）
     var servingPort: Int = 0
+    /// G286：实际绑定 host（registry provider.host / --host= 的生效值；与 snapshot 的「配置值」并列对照）
+    var boundHost: String = "127.0.0.1"
 
     // ---------- 在途计数 ----------
 
@@ -600,6 +622,9 @@ final class HubProviderRuntime {
                 "pid": Int(getpid()),
                 "host": catalog.config.host,
                 "port": servingPort > 0 ? servingPort : catalog.config.port,
+                // G286：配置值（host/port）之外的生效绑定值 —— 两者不一致 ⇒ 改完配置还没重启中枢
+                "bound_host": boundHost,
+                "bound_port": servingPort > 0 ? servingPort : catalog.config.port,
                 "started_at": ISO8601DateFormatter().string(from: startedAt),
                 "uptime_sec": Int(Date().timeIntervalSince(startedAt)),
                 "swap_on_select": catalog.config.swapOnSelect,
@@ -801,19 +826,177 @@ final class HubProviderRuntime {
     }
 }
 
+// MARK: - 入站鉴权（G286 · 设计 §4：scope / 白名单 / allowSwap / 回环免 key）
+
+enum HubAuthProvider {
+    struct Check {
+        var status: Int?              // nil = 放行
+        var body: [String: Any]?
+        var entry: KeyEntry?          // 认证通过的 key（匿名回环 = nil ⇒ 全量权限）
+    }
+
+    /// admin 面：含整机内存水位与全部模型（含未 exposed），inference key 不该看到机器画像
+    static let adminPaths: Set<String> = ["/v1/hub/status", "/v1/hub/ensure"]
+
+    /// 推理面：两种 scope 都能过（admin ⊇ inference）
+    static let inferencePaths: Set<String> = [
+        "/v1/models", "/models",
+        "/v1/chat/completions", "/v1/completions",
+        "/v1/audio/transcriptions", "/v1/audio/translations",
+        "/v1/images/generations",
+        "/v1/video/generations", "/v1/videos/generations",
+    ]
+
+    /// 纯函数：nil / 解析失败 ⇒ false（从严按非回环处理）
+    static func isLoopback(host: String?) -> Bool {
+        guard let h = host?.trimmingCharacters(in: .whitespaces).lowercased(), !h.isEmpty else { return false }
+        return h == "127.0.0.1" || h == "::1" || h == "localhost"
+    }
+
+    /// 头解析：`Authorization: Bearer <token>` 与 `x-api-key: <token>` 都认；
+    /// 畸形头（无 Bearer 前缀）⇒ nil（按缺 key 处理 ⇒ 非回环时 401）。
+    static func extractToken(_ req: HubHTTPServer.Request) -> String? {
+        if let auth = req.header("authorization") {
+            let t = auth.trimmingCharacters(in: .whitespaces)
+            guard t.lowercased().hasPrefix("bearer ") else { return nil }
+            let v = String(t.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            return v.isEmpty ? nil : v
+        }
+        if let k = req.header("x-api-key") {
+            let v = k.trimmingCharacters(in: .whitespaces)
+            return v.isEmpty ? nil : v
+        }
+        return nil
+    }
+
+    /// 中间件主判（工头裁定 1）：
+    ///  · /health · /healthz 匿名；
+    ///  · 回环 + loopbackNoAuth=true：无 key / 非 dk_ 头 ⇒ 匿名放行（现有本机客户端零改动）；
+    ///    dk_ 头 ⇒ 严格认证（无效/已吊销 ⇒ 401），命中按该 key 的 scope/白名单走；
+    ///  · 回环但 loopbackNoAuth=false，或一律非回环：必须有效 key，缺/错都 401。
+    static func check(_ req: HubHTTPServer.Request, catalog: ProviderCatalog) -> Check {
+        if req.path == "/health" || req.path == "/healthz" {
+            return Check(status: nil, body: nil, entry: nil)
+        }
+        let token = extractToken(req)
+        if isLoopback(host: req.remote) && catalog.config.loopbackNoAuth {
+            if token == nil || !token!.hasPrefix("dk_") {
+                return Check(status: nil, body: nil, entry: nil)
+            }
+            guard let entry = ProviderKeys.authenticate(token: token!) else {
+                return Check(status: 401, body: unauthorizedBody(echoToken: token), entry: nil)
+            }
+            return scopeCheck(entry: entry, path: req.path)
+        }
+        guard let token else {
+            return Check(status: 401, body: missingKeyBody(), entry: nil)
+        }
+        guard let entry = ProviderKeys.authenticate(token: token) else {
+            return Check(status: 401, body: unauthorizedBody(echoToken: token), entry: nil)
+        }
+        return scopeCheck(entry: entry, path: req.path)
+    }
+
+    private static func scopeCheck(entry: KeyEntry, path: String) -> Check {
+        if adminPaths.contains(path), entry.scope != .admin {
+            return Check(status: 403, body: [
+                "error": [
+                    "message": "This API key (scope: \(entry.scope.rawValue)) cannot access \(path). Use an admin key.",
+                    "type": "invalid_request_error",
+                    "code": "insufficient_scope",
+                ]
+            ], entry: entry)
+        }
+        return Check(status: nil, body: nil, entry: entry)
+    }
+
+    // ---------- 错误体（设计 §4.4：OpenAI 风格；401 只回显 prefix ≤10 字符） ----------
+
+    static func missingKeyBody() -> [String: Any] {
+        ["error": [
+            "message": "Missing API key. Pass it as 'Authorization: Bearer ***' or 'x-api-key' header.",
+            "type": "invalid_request_error",
+            "code": "invalid_api_key",
+        ]]
+    }
+
+    static func unauthorizedBody(echoToken: String?) -> [String: Any] {
+        let echo: String
+        if let t = echoToken, t.count >= 3 { echo = String(t.prefix(10)) + "…" } else { echo = "…" }
+        return ["error": [
+            "message": "Incorrect API key provided: \(echo)",
+            "type": "invalid_request_error",
+            "code": "invalid_api_key",
+        ]]
+    }
+
+    static func modelNotFoundBody(_ id: String) -> [String: Any] {
+        ["error": [
+            "message": "The model '\(id)' does not exist or is not visible to this API key.",
+            "type": "invalid_request_error",
+            "code": "model_not_found",
+        ]]
+    }
+
+    static func modelNotLoadedBody(_ id: String) -> [String: Any] {
+        ["error": [
+            "message": "Model '\(id)' is not resident and this API key has allowSwap=false. "
+                     + "Ask an admin to ensure it first, or use a key with allowSwap=true.",
+            "type": "invalid_request_error",
+            "code": "model_not_loaded",
+        ]]
+    }
+
+    // ---------- 白名单与 allowSwap ----------
+
+    /// 白名单对所有 key 生效（含 admin）；["*"] = 全部；匿名回环无白名单。
+    static func allows(entry: KeyEntry?, modelID: String) -> Bool {
+        guard let e = entry else { return true }
+        return e.models.contains("*") || e.models.contains(modelID)
+    }
+
+    /// /v1/models（含 /models 别名）按 key 白名单过滤 data[]
+    static func filterModels(_ payload: [String: Any], entry: KeyEntry?) -> [String: Any] {
+        guard let e = entry, !e.models.contains("*"),
+              var data = payload["data"] as? [[String: Any]] else { return payload }
+        let allowed = Set(e.models)
+        data = data.filter { allowed.contains(($0["id"] as? String) ?? "") }
+        var out = payload
+        out["data"] = data
+        return out
+    }
+
+    /// allowSwap 严格语义（工头裁定 3）：推理路由解析出目标模型后、未就绪且该 key allowSwap=false
+    /// ⇒ 409 model_not_loaded，⛔ 不触发任何 ensure / 切换副作用。匿名回环与 admin 显式 ensure 不受约束。
+    static func swapGate(entry: KeyEntry?, model: ProviderModel, runtime: HubProviderRuntime) -> [String: Any]? {
+        guard let e = entry, !e.allowSwap, !runtime.isReady(model) else { return nil }
+        return modelNotLoadedBody(model.id)
+    }
+}
+
 // MARK: - 路由
 
 enum HubProviderRouter {
     static func handle(_ req: HubHTTPServer.Request, _ res: HubHTTPServer.Response,
                        runtime: HubProviderRuntime) {
         let method = req.method.uppercased()
+        // G286 入站鉴权中间件：先于任何路由 / ensure（设计 §4.2）
+        let authCatalog = ProviderCatalog.load()
+        let auth = HubAuthProvider.check(req, catalog: authCatalog)
+        if let st = auth.status, let body = auth.body {
+            res.json(st, body)
+            return
+        }
+        let entry = auth.entry
         switch (method, req.path) {
         case ("GET", "/healthz"), ("GET", "/health"):
             res.json(200, ["status": "ok", "pid": Int(getpid())])
 
         case ("GET", "/v1/models"), ("GET", "/models"):
             let catalog = ProviderCatalog.load()
-            res.json(200, catalog.modelsPayload(scope: catalog.config.catalogScope) { m in runtime.isReady(m) })
+            var payload = catalog.modelsPayload(scope: catalog.config.catalogScope) { m in runtime.isReady(m) }
+            payload = HubAuthProvider.filterModels(payload, entry: entry)
+            res.json(200, payload)
 
         case ("GET", "/v1/hub/status"):
             let catalog = ProviderCatalog.load()
@@ -823,16 +1006,19 @@ enum HubProviderRouter {
                                            reserveGB: cfg.reserveGB))
 
         case ("POST", "/v1/chat/completions"), ("POST", "/v1/completions"):
-            chat(req, res, runtime: runtime)
+            chat(req, res, runtime: runtime, entry: entry)
 
         case ("POST", "/v1/audio/transcriptions"), ("POST", "/v1/audio/translations"):
-            audio(req, res, runtime: runtime)
+            audio(req, res, runtime: runtime, entry: entry)
 
         case ("POST", "/v1/images/generations"):
-            images(req, res, runtime: runtime)
+            images(req, res, runtime: runtime, entry: entry)
 
         case ("POST", "/v1/video/generations"), ("POST", "/v1/videos/generations"):
-            video(req, res, runtime: runtime)
+            video(req, res, runtime: runtime, entry: entry)
+
+        case ("POST", "/v1/hub/ensure"):
+            ensure(req, res, runtime: runtime, entry: entry)
 
         default:
             res.json(404, ["error": ["message": "没有这个路径：\(method) \(req.path)", "type": "invalid_request_error"]])
@@ -842,7 +1028,7 @@ enum HubProviderRouter {
     // ---------- 对话 ----------
 
     private static func chat(_ req: HubHTTPServer.Request, _ res: HubHTTPServer.Response,
-                             runtime: HubProviderRuntime) {
+                             runtime: HubProviderRuntime, entry: KeyEntry?) {
         let catalog = ProviderCatalog.load()
         guard var payload = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
             res.json(400, ["error": ["message": "请求体不是合法 JSON", "type": "invalid_request_error"]])
@@ -864,6 +1050,16 @@ enum HubProviderRouter {
         let model = resolution.model
         guard let port = model.port else {
             res.json(503, ["error": ["message": "「\(model.id)」没有声明端口", "type": "server_error"]])
+            return
+        }
+
+        // G286：白名单 + allowSwap 严格门 —— 在 ensure/切换之前，409 不产生任何拉起/切换副作用
+        if !HubAuthProvider.allows(entry: entry, modelID: model.id) {
+            res.json(404, HubAuthProvider.modelNotFoundBody(model.id))
+            return
+        }
+        if let gate = HubAuthProvider.swapGate(entry: entry, model: model, runtime: runtime) {
+            res.json(409, gate)
             return
         }
 
@@ -933,10 +1129,49 @@ enum HubProviderRouter {
         relay.start()
     }
 
+    // ---------- 就绪探测 / 拉起（按模型 id，不转发请求本身） ----------
+
+    private static func ensure(_ req: HubHTTPServer.Request, _ res: HubHTTPServer.Response,
+                               runtime: HubProviderRuntime, entry: KeyEntry?) {
+        let catalog = ProviderCatalog.load()
+        guard let payload = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+              let requested = (payload["model"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+              !requested.isEmpty else {
+            res.json(400, ["error": ["message": "请求体需要 {\"model\":\"<模型 id>\"}",
+                                     "type": "invalid_request_error"]])
+            return
+        }
+        guard let model = catalog.resolve(requested)?.model else {
+            res.json(400, ["error": ["message": "registry 里没有模型「\(requested)」",
+                                     "type": "invalid_request_error"]])
+            return
+        }
+        // G286：白名单对所有 key 生效（含 admin）；ensure 本体是管理动作，不受 allowSwap 约束
+        if !HubAuthProvider.allows(entry: entry, modelID: model.id) {
+            res.json(404, HubAuthProvider.modelNotFoundBody(model.id))
+            return
+        }
+        runtime.startRequest(model.id)
+        let e = runtime.ensureReady(model, catalog: catalog)
+        runtime.finishRequest(model.id)
+        if e.ok {
+            res.json(200, ["ok": true, "model": model.id, "kind": e.kind.rawValue,
+                            "seconds": e.seconds, "message": e.message])
+        } else {
+            res.json(e.httpStatus, ["error": [
+                "message": e.message,
+                "type": e.kind == .busy ? "model_busy" : "server_error",
+                "requested": model.id,
+                "kind": e.kind.rawValue,
+            ]])
+        }
+    }
+
     // ---------- 音频（multipart 透传） ----------
 
     private static func audio(_ req: HubHTTPServer.Request, _ res: HubHTTPServer.Response,
-                              runtime: HubProviderRuntime) {
+                              runtime: HubProviderRuntime, entry: KeyEntry?) {
         let catalog = ProviderCatalog.load()
         let requested = formField(req.body, name: "model")
             ?? ((try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any])?["model"] as? String
@@ -944,6 +1179,15 @@ enum HubProviderRouter {
         let resolution = catalog.resolve(requested) ?? catalog.defaultModel.map { ProviderResolution(model: $0, matchedBy: "default") }
         guard let model = resolution?.model, let port = model.port else {
             res.json(400, ["error": ["message": "无法确定音频模型（requested=\(requested)）", "type": "invalid_request_error"]])
+            return
+        }
+        // G286：白名单 + allowSwap 严格门（在 ensure 之前，409 无副作用）
+        if !HubAuthProvider.allows(entry: entry, modelID: model.id) {
+            res.json(404, HubAuthProvider.modelNotFoundBody(model.id))
+            return
+        }
+        if let gate = HubAuthProvider.swapGate(entry: entry, model: model, runtime: runtime) {
+            res.json(409, gate)
             return
         }
         runtime.startRequest(model.id)
@@ -993,7 +1237,7 @@ enum HubProviderRouter {
     // ---------- 文生图（ComfyUI · 脚本方言） ----------
 
     private static func images(_ req: HubHTTPServer.Request, _ res: HubHTTPServer.Response,
-                               runtime: HubProviderRuntime) {
+                               runtime: HubProviderRuntime, entry: KeyEntry?) {
         let catalog = ProviderCatalog.load()
         guard let body = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
             res.json(400, ["error": ["message": "请求体不是合法 JSON", "type": "invalid_request_error"]])
@@ -1020,6 +1264,15 @@ enum HubProviderRouter {
         let seed = (body["seed"] as? NSNumber)?.intValue ?? (Int(Date().timeIntervalSince1970) % 100_000)
         let prefix = "hub_" + String(Int(Date().timeIntervalSince1970))
 
+        // G286：白名单 + allowSwap 严格门（在 ensure 之前，409 无副作用）
+        if !HubAuthProvider.allows(entry: entry, modelID: model.id) {
+            res.json(404, HubAuthProvider.modelNotFoundBody(model.id))
+            return
+        }
+        if let gate = HubAuthProvider.swapGate(entry: entry, model: model, runtime: runtime) {
+            res.json(409, gate)
+            return
+        }
         runtime.startRequest(model.id)
         let ensure = runtime.ensureReady(model, catalog: catalog)
         guard ensure.ok else {
@@ -1082,7 +1335,7 @@ enum HubProviderRouter {
     // ---------- 视频（H3 · 同路径 JSON 透传） ----------
 
     private static func video(_ req: HubHTTPServer.Request, _ res: HubHTTPServer.Response,
-                              runtime: HubProviderRuntime) {
+                              runtime: HubProviderRuntime, entry: KeyEntry?) {
         let catalog = ProviderCatalog.load()
         guard var body = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
             res.json(400, ["error": ["message": "请求体不是合法 JSON", "type": "invalid_request_error"]])
@@ -1094,6 +1347,15 @@ enum HubProviderRouter {
         guard let model, let port = model.port else {
             res.json(400, ["error": ["message": "registry 里没有可用的视频模型（requested=\(requested)）",
                                       "type": "invalid_request_error"]])
+            return
+        }
+        // G286：白名单 + allowSwap 严格门（在 ensure 之前，409 无副作用）
+        if !HubAuthProvider.allows(entry: entry, modelID: model.id) {
+            res.json(404, HubAuthProvider.modelNotFoundBody(model.id))
+            return
+        }
+        if let gate = HubAuthProvider.swapGate(entry: entry, model: model, runtime: runtime) {
+            res.json(409, gate)
             return
         }
         runtime.startRequest(model.id)
@@ -1154,13 +1416,20 @@ enum HubProviderCLI {
         var port = catalog.config.port
         if let a = arguments.first(where: { $0.hasPrefix("--port=") }),
            let v = Int(a.replacingOccurrences(of: "--port=", with: "")) { port = v }
+        // G286：--host= 覆盖 registry provider.host（缺省取配置值）；registry 的 host 到这里才算真接线
+        var host = catalog.config.host
+        if let a = arguments.first(where: { $0.hasPrefix("--host=") }) {
+            let v = String(a.dropFirst("--host=".count)).trimmingCharacters(in: .whitespaces)
+            if !v.isEmpty { host = v }
+        }
         guard port > 0, port < 65536, let p = UInt16(exactly: port) else {
             print("端口不合法：\(port)")
             return 2
         }
         let runtime = HubProviderRuntime()
         runtime.servingPort = port
-        let server = HubHTTPServer(port: p) { req, res in
+        runtime.boundHost = host
+        let server = HubHTTPServer(port: p, host: host) { req, res in
             HubProviderRouter.handle(req, res, runtime: runtime)
         }
         do {
@@ -1170,7 +1439,7 @@ enum HubProviderCLI {
             print("启动失败：\(error.localizedDescription)")
             return 1
         }
-        HubProviderLog.write("Dockolate Hub 供应商已启动：http://127.0.0.1:\(p)/v1"
+        HubProviderLog.write("Dockolate Hub 供应商已启动：http://\(host):\(p)/v1"
                              + " · registry=\(catalog.source) · main=\(catalog.selectable.map { $0.id }.joined(separator: ","))"
                              + " · 默认=\(catalog.defaultModel?.id ?? "-")")
         writeStateFile(port: port, catalog: catalog, runtime: runtime)
@@ -1237,11 +1506,32 @@ enum HubProviderCLI {
                 "recipe": m.recipe ?? "",
             ])
         }
+        // G286：生效绑定值 —— provider.json <60s 新鲜才报（否则标 stale）；与 registry 配置值 host/port 并列
+        var boundHost: String = "unknown"
+        var boundPort = 0
+        var providerPid = 0
+        var stateStale = true
+        if let d = try? Data(contentsOf: URL(fileURLWithPath: statePath)),
+           let snapObj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+           let gen = snapObj["generated_at"] as? String,
+           let when = ISO8601DateFormatter().date(from: gen),
+           Date().timeIntervalSince(when) < 60 {
+            stateStale = false
+            if let p = snapObj["provider"] as? [String: Any] {
+                boundHost = (p["bound_host"] as? String) ?? "unknown"
+                boundPort = (p["bound_port"] as? NSNumber)?.intValue ?? 0
+                providerPid = (p["pid"] as? NSNumber)?.intValue ?? 0
+            }
+        }
         let obj: [String: Any] = [
             "registry": catalog.source,
             "provider": [
                 "host": catalog.config.host,
                 "port": catalog.config.port,
+                "bound_host": boundHost,
+                "bound_port": boundPort,
+                "provider_pid": providerPid,
+                "state_file_stale": stateStale,
                 "default_model": catalog.defaultModel?.id ?? "",
                 "swap_on_select": catalog.config.swapOnSelect,
                 "swap_drain_seconds": catalog.config.swapDrainSeconds,

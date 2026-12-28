@@ -92,6 +92,7 @@ enum AdminAPI {
         case "model.stop":              return modelStop(req)
         case "config.get":              return configGet()
         case "config.set":              return configSet(req)
+        case "provider.set":            return providerSet(req)
         case "workgroup.list":          return workgroupList()
         case "workgroup.add":           return workgroupAdd(req)
         case "workgroup.remove":        return workgroupRemove(req)
@@ -104,7 +105,7 @@ enum AdminAPI {
     private static func help() -> Int32 {
         let ops = [
             "status", "model.list", "model.get", "model.add", "model.update", "model.remove",
-            "model.launch", "model.stop", "config.get", "config.set",
+            "model.launch", "model.stop", "config.get", "config.set", "provider.set",
             "workgroup.list", "workgroup.add", "workgroup.remove", "doctor",
         ]
         return emit([
@@ -682,6 +683,44 @@ enum AdminAPI {
             case .ok:
                 return emit(["ok": true, "config": ["reserveGB": (root["reserveGB"] as? NSNumber)?.doubleValue ?? 6,
                                                      "scanDirs": (root["scanDirs"] as? [String]) ?? []]])
+            }
+        }
+    }
+
+    // MARK: - provider（G286：hub 绑定地址；读改写只动 provider.host，未知键保留）
+
+    /// 仅接受 127.0.0.1 / 0.0.0.0 / 合法 IPv4 字面量 —— 不做主机名解析，防手滑写出监听不起来的值
+    private static func validProviderHost(_ h: String) -> Bool {
+        if h == "127.0.0.1" || h == "0.0.0.0" { return true }
+        let parts = h.split(separator: ".")
+        guard parts.count == 4 else { return false }
+        for part in parts {
+            guard part.allSatisfy({ $0.isNumber }), let n = Int(part), n >= 0, n <= 255 else { return false }
+        }
+        return true
+    }
+
+    private static func providerSet(_ req: [String: Any]) -> Int32 {
+        guard let p = req["provider"] as? [String: Any],
+              let host = (p["host"] as? String)?.trimmingCharacters(in: .whitespaces),
+              !host.isEmpty else {
+            return fail("缺少 provider.host（载荷形如 {\"op\":\"provider.set\",\"provider\":{\"host\":\"0.0.0.0\"}}）",
+                         code: "usage", exit: 2)
+        }
+        guard validProviderHost(host) else {
+            return fail("provider.host 只接受 127.0.0.1 / 0.0.0.0 / 合法 IPv4 字面量（收到：\(host)）")
+        }
+        switch readRegistry() {
+        case .err(let m): return fail(m, code: "io")
+        case .ok(var root):
+            var prov = (root["provider"] as? [String: Any]) ?? [:]
+            prov["host"] = host
+            root["provider"] = prov
+            switch writeRegistry(root) {
+            case .err(let m): return fail(m, code: "io")
+            case .ok:
+                return emit(["ok": true, "provider": prov, "restart_required": true,
+                             "note": "配置已改；重启中枢服务（launchctl kickstart）后生效。hub 不托管引擎，重启不动在跑模型。"])
             }
         }
     }

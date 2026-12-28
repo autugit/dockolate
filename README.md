@@ -80,11 +80,10 @@ policy in one file. Two small entry points read it:
 | `Dockolate --ensure=<model> [--json]` | may this model be started right now? exit 0 = yes, 4 = blocked (prints the blockers), 5 = undecidable, 6 = switch failed |
 | `Dockolate --hub-status` | print the last hub sample and how stale it is |
 
-The background sampler ships as a **separate bundle** (`…dockolate.hub`, `LSUIElement`).
-That is not cosmetic: with the same bundle id as the GUI, macOS decides "Dockolate is
-already running" and a Dock click goes to a window-less background process — the app
-looks broken. It only samples; it never supervises engines, so restarting or killing it
-cannot touch a model that is running.
+The background sampler is the **same app bundle** (`Dockolate.app`, started with `--hub`
+by a LaunchAgent). It never creates an `NSApplication`, so macOS does not register it
+as a running app instance and a Dock click always reaches the GUI. It only samples; it
+never supervises engines, so restarting or killing it cannot touch a model that is running.
 
 The GUI writes the same state file when the hub is stale (>10 s), so the two never fight
 over it, and the manager header tells you which one is writing
@@ -152,12 +151,17 @@ Three things here are uncommon in existing tools:
 
 ```bash
 git clone https://github.com/autugit/dockolate.git && cd dockolate
-./install.sh          # build → ~/Applications → LaunchAgent (login item + auto-restart)
+./build.sh && bash tools/install-system.command   # build → incremental in-place update of /Applications/Dockolate.app → LaunchAgents
 ```
 
-Uninstall: `./uninstall.sh`
+Uninstall: `bash tools/uninstall-system.command`
 
 Build only (no install): `./build.sh` → `build/Dockolate.app`
+
+One app only: the GUI and the local-model hub / provider (`--serve`, `--hub`, `--cli`)
+are the same binary inside `Dockolate.app`. Updates are **incremental in place** —
+only files whose SHA-256 changed are replaced, the bundle path and bundle id stay the
+same, and the LaunchAgents are only rewritten when their contents change.
 
 Requires macOS 13+ and the Xcode command line tools. The build targets Apple
 Silicon; for Intel change `-target arm64-apple-macosx13.0` in `build.sh` to
@@ -436,14 +440,10 @@ Dockolate --doctor                                                # 完整性/�
 契约与字段说明见 [`docs/CLI_API.md`](docs/CLI_API.md)；发布版安装（`/Applications`，root 只读）
 见 `tools/install-system.command`。
 
-## 两套图标（同一块巧克力，两种身份）
+## 图标
 
-| 包 | 图标 | 小尺寸剪影 |
-|---|---|---|
-| `Dockolate.app`（GUI） | 2×2 巧克力板**顶满整个图标**（无背景留边），四格各刻一个字母 **C / G / M / Z**，左上角融化淋面从图标边缘流下 | ≤32 px：四格 + **左上角一格点亮** |
-| `DockolateHub.app`（中枢） | 同一块板、同一淋面、同一光位，**四格不刻字** —— 十字交点压着**一大滴半透明蜂蜜**（不规则、带下坠蜜丝） | ≤32 px：四格同色 + **中心一枚琥珀圆点** |
-
-- 同一系列靠「巧克力板 + 左上淋面 + 哑光深棕 + 边缘倒角」认出是一家；不同靠**身份色块的位置**——GUI 在左上角，中枢在正中。
+2×2 巧克力板**顶满整个图标**（无背景留边），四格各刻一个字母 **C / G / M / Z**，左上角融化淋面从图标边缘流下；
+小尺寸 ≤32 px：四格 + **左上角一格点亮**。
 - **顶满 + 自带圆角**：源图直接按 macOS 图标规范出图（正方形、圆角方形本体、外轮廓一圈内收倒角），并且把一张「标准形状参考图」一起喂给模型（`build/icon/redraw/shape-ref.png` 的做法）；`--trim` 只负责把本体从白底上抠出来、对齐到 1024，不再程序化加倒角——模型画的倒角和我们的假倒角会打架。
 - **超椭圆遮罩**：macOS 图标本体是 squircle（|x|^n+|y|^n=1，n≈5），不是圆角矩形；`squircle_mask()` 按参数方程采样成多边形再超采样，四角才「饱满连续」，普通圆角矩形会显得略方。
 - **抠图去白边**：白底出图的边缘常有 1~3 px 近白描边和很淡的投影，`trim_to_body()` 会向内收到不再发白为止，并用较小的一条边取正方形，宁可少几像素也不把白底带进来。
@@ -451,10 +451,9 @@ Dockolate --doctor                                                # 完整性/�
 生成命令（源图在 `resources/`，`build.sh` 只负责把成品 icns 拷进包）：
 
 ```bash
-python3 tools/icon_from_image.py resources/icon-source.jpg     build/icon --name=Dockolate   --variant=dock --trim
-python3 tools/icon_from_image.py resources/hub-icon-source.jpg build/icon --name=DockolateHub --variant=hub  --trim
+python3 tools/icon_from_image.py resources/icon-source.jpg build/icon --name=Dockolate --variant=dock --trim
 ```
 
 不给 `--crop` 时退回旧行为（居中方形裁切 + `--zoom` 留边 + 暗角），老命令照旧可用。
 
-只换中枢一个包：`bash tools/install-hub-app.command`（旧包挪 `~/Applications/_prev`，不删除）。
+更新（唯一通道）：`./build.sh && bash tools/install-system.command` —— 原地增量更新 `/Applications/Dockolate.app`（同一路径 / 同一 bundle id）。

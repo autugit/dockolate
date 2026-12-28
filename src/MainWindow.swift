@@ -1,15 +1,18 @@
 // ============================================================
-// 主窗口（v1.6）：卡片式双页 —— 首页 / AI 管理
+// 主窗口（v1.9+）：卡片式双页 —— 资源管理器 / AI中枢 + 顶部常驻「模型运行时」
 // ============================================================
 //
-// 首页 = 原来的「进程排行窗口」那套内容，改成卡片：
-//   系统总览（C/G/M 三格）→ 内存去向 → 本机 AI 模型 → 三榜进程
+// 顶部常驻（App 级，不随页签切换，2026-12-23 用户令 · DESIGN §3.39）：模型运行时。
 //
-// AI 管理 = 新增页：
-//   ① 模型运行时：内存里每个模型这一趟跑了多久、平均 prefill / decode、请求与 token 量（可展开）
-//   ② 模型管理器：扫盘出来的全部权重，按类别分组，三色标出「当前可用内存还拉得起吗」，
+// 资源管理器 = 原「首页」（监控）：
+//   系统总览（C/G/M 三格）→ 内存去向 → 三榜进程
+//   （原「本机 AI 模型」卡已移除：内容由顶部常驻的模型运行时覆盖）
+//
+// AI中枢 = 原「AI 管理」（操作）：
+//   ① 模型管理器：扫盘出来的全部权重，按引擎分组，三色标出「当前可用内存还拉得起吗」，
 //      可从这里拉起 / 卸载（没有启动配方的会明说，不假装能点）
-//   ③ 工作组：几个模型绑成一个名字一起拉起 / 一起停，合计内存同样三色判定
+//   ② 工作组：几个模型绑成一个名字一起拉起 / 一起停，合计内存同样三色判定
+//   （原「模型运行时」卡已提到顶部常驻区）
 //
 // 布局全部走 NSStackView + Auto Layout（不再手工摆 frame）：卡片页天然是一列，
 // 滚动视图负责长内容；验收靠进程内 cacheDisplay（本机无屏幕录制权限）。
@@ -46,34 +49,6 @@ final class ProcLineView: NSView {
     }
 }
 
-/// 首页 / 运行时：模型一行（名称 · 状态 · 内存）
-final class ModelLineView: NSView {
-    private let nameLabel = dkLabel("—", font: DS.row, color: DS.ink)
-    private let pill = Pill("—")
-    private let memLabel = dkLabel("", font: DS.rowMono, color: DS.ink, align: .right)
-
-    init() {
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        let stack = dkHStack([nameLabel, dkSpacer(), pill, memLabel], spacing: 8)
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-        ])
-        memLabel.widthAnchor.constraint(equalToConstant: 74).isActive = true
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func update(name: String, state: ModelState, mem: Double) {
-        nameLabel.stringValue = name
-        pill.update(state.text, color: state.color)
-        memLabel.stringValue = mem > 0.01 ? String(format: "%.2f GB", mem) : "—"
-    }
-}
-
 // ============================================================
 // MARK: - 运行时（每个在内存里的模型一行，可展开细节）
 // ============================================================
@@ -92,6 +67,14 @@ final class RuntimeRowView: NSView {
     private let detailStack: NSStackView
     private let detailLabels: [NSTextField]
     private var expanded = false
+    /// 窄窗两行排版（2026-12-27 用户令）：行宽 < narrowBreak 时模型名独占第 1 行，引擎/状态/内存/卸载落第 2 行。
+    static let narrowBreak: CGFloat = 580
+    private let rowA = NSStackView()
+    private let rowB = NSStackView()
+    private let spacerWide = dkSpacer()
+    private let spacerNarrow = dkSpacer()
+    private var narrowApplied = false
+    private var engineName = ""
     var onToggle: (() -> Void)?
     var onStop: (() -> Void)?
 
@@ -123,7 +106,16 @@ final class RuntimeRowView: NSView {
         metricLine.maximumNumberOfLines = 2
         nameLabel.setContentCompressionResistancePriority(.init(300), for: .horizontal)
 
-        let top = dkHStack([disclosure, nameLabel, engineLabel, dkSpacer(), pill, memLabel, stopButton], spacing: 8)
+        rowA.orientation = .horizontal
+        rowA.alignment = .centerY
+        rowA.spacing = 8
+        rowA.translatesAutoresizingMaskIntoConstraints = false
+        rowB.orientation = .horizontal
+        rowB.alignment = .centerY
+        rowB.spacing = 8
+        rowB.translatesAutoresizingMaskIntoConstraints = false
+        arrangeRows(narrow: false)
+        let top = dkVStack([rowA, rowB], spacing: 4)
         let root = dkVStack([top, metricLine, detailStack], spacing: 4)
         addSubview(root)
         NSLayoutConstraint.activate([
@@ -132,6 +124,8 @@ final class RuntimeRowView: NSView {
             root.leadingAnchor.constraint(equalTo: leadingAnchor),
             root.trailingAnchor.constraint(equalTo: trailingAnchor),
             top.widthAnchor.constraint(equalTo: root.widthAnchor),
+            rowA.widthAnchor.constraint(equalTo: top.widthAnchor),
+            rowB.widthAnchor.constraint(equalTo: top.widthAnchor),
             metricLine.widthAnchor.constraint(equalTo: root.widthAnchor),
             detailStack.widthAnchor.constraint(equalTo: root.widthAnchor),
         ])
@@ -154,11 +148,66 @@ final class RuntimeRowView: NSView {
         disclosure.title = on ? "▾" : "▸"
     }
 
+    /// 宽版单行 / 窄版两行（2026-12-27 用户令）：窄时模型名独占第 1 行，引擎·状态·内存·卸载在第 2 行。
+    private func arrangeRows(narrow: Bool) {
+        func fill(_ row: NSStackView, _ views: [NSView]) {
+            for v in row.arrangedSubviews {
+                row.removeArrangedSubview(v)
+                v.removeFromSuperview()
+            }
+            for v in views { row.addArrangedSubview(v) }
+        }
+        engineLabel.stringValue = engineName.isEmpty ? "" : (narrow ? engineName : "· " + engineName)
+        if narrow {
+            // 2026-12-27 用户令补：窄窗第一行放不下时模型名折成 ≤2 行（完整显示，⛔ 不尾截成「…」）
+            nameLabel.usesSingleLineMode = false
+            nameLabel.maximumNumberOfLines = 2
+            nameLabel.lineBreakMode = .byTruncatingTail
+            nameLabel.cell?.wraps = true
+            nameLabel.cell?.truncatesLastVisibleLine = true
+            fill(rowA, [disclosure, nameLabel, spacerWide])
+            fill(rowB, [engineLabel, pill, spacerNarrow, memLabel, stopButton])
+            rowB.isHidden = false
+            nameLabel.setContentCompressionResistancePriority(.init(300), for: .horizontal)
+        } else {
+            nameLabel.usesSingleLineMode = true
+            nameLabel.maximumNumberOfLines = 1
+            nameLabel.lineBreakMode = .byTruncatingTail
+            nameLabel.cell?.wraps = false
+            nameLabel.cell?.truncatesLastVisibleLine = false
+            nameLabel.preferredMaxLayoutWidth = 0
+            nameLabel.invalidateIntrinsicContentSize()
+            fill(rowA, [disclosure, nameLabel, engineLabel, spacerWide, pill, memLabel, stopButton])
+            fill(rowB, [])
+            rowB.isHidden = true
+            nameLabel.setContentCompressionResistancePriority(.init(300), for: .horizontal)
+        }
+        narrowApplied = narrow
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        let want = newSize.width > 0 && newSize.width < Self.narrowBreak
+        if want != narrowApplied { arrangeRows(narrow: want) }
+    }
+
+    override func layout() {
+        super.layout()
+        guard narrowApplied else { return }
+        let dw = disclosure.frame.width > 2 ? disclosure.frame.width : 18
+        let w = max(80, bounds.width - dw - 24)
+        if abs(nameLabel.preferredMaxLayoutWidth - w) > 0.5 {
+            nameLabel.preferredMaxLayoutWidth = w
+            nameLabel.invalidateIntrinsicContentSize()
+        }
+    }
+
     func update(name: String, engine: String, state: ModelState, memGB: Double,
                 metric: RuntimeMetric?, action: ModelActionRunner.State?,
                 canStop: Bool = true, busy: Bool = false, blockedReason: String? = nil) {
         nameLabel.stringValue = name
-        engineLabel.stringValue = engine.isEmpty ? "" : "· " + engine
+        engineName = engine
+        engineLabel.stringValue = engine.isEmpty ? "" : (narrowApplied ? engine : "· " + engine)
         pill.update(state.text, color: state.color)
         memLabel.stringValue = memGB > 0.01 ? String(format: "%.2f GB", memGB) : "—"
         memLabel.toolTip = "物理占用（不可回收）：匿名 dirty + wired + Metal/GPU，与活动监视器同口径"
@@ -185,6 +234,7 @@ final class RuntimeRowView: NSView {
                 let dc = m.displayDecodeTokS
                 bits.append("prefill " + (pf.map { String(format: "%.0f tok/s", $0) } ?? "—"))
                 bits.append("decode " + (dc.map { String(format: "%.1f tok/s", $0) } ?? "—"))
+                if let c = m.concurrencyText { bits.append(c) }   // 并发 >1 路才显示（DESIGN §3.38）
                 if m.requests > 0 { bits.append("\(m.requests) 次请求") }
                 if m.tokensIn > 0 || m.tokensOut > 0 {
                     bits.append("输入 \(compactCount(m.tokensIn)) / 输出 \(compactCount(m.tokensOut))")
@@ -217,6 +267,9 @@ final class RuntimeRowView: NSView {
                 d.append("备注：" + m.note)
             } else {
                 d.append("本次加载后还没有请求")
+            }
+            if let n = m.liveConcurrency, n > 1 {
+                d.append("当前并发：\(n) 路（引擎自报在途请求数；只有 1 路时不显示）")
             }
             d.append("口径：速度取瞬时（prefill 最近一次有新增输入的请求；decode 最近 3 秒实际生成，空闲显示最近一次）；请求 / 输入 / 输出为自本次加载累计")
         } else {
@@ -254,7 +307,10 @@ final class RuntimeRowView: NSView {
 /// 「近 5 分钟」「映射多少 GB」这类口径提示）。
 private func runtimeMetricTooltip(_ m: RuntimeMetric) -> String {
     var lines = ["prefill / decode 显示瞬时速度：prefill = 最近一次有新增输入的请求（prompt_read ÷ prompt_ms）；"
-                 + "decode = 最近 3 秒实际生成的 token/秒（引擎逐 token 计数），空闲时显示最近一次请求的解码速度。"]
+                 + "decode = 最近窗口实际生成的 token/秒，多路并发时是所有并发生成的速度之和（不是某一路），空闲时显示最近一次解码速度。"]
+    if let n = m.liveConcurrency, n > 1 {
+        lines.append("当前并发：\(n) 路（引擎自报的在途请求数，含 prefill / decode；只有 1 路时不显示）。")
+    }
     if !m.prefillLabel.isEmpty { lines.append("prefill 这条读数的来源：\(m.prefillLabel)。") }
     lines.append("prefill 只统计真正读了新输入的请求：前缀缓存命中占绝大多数的请求，prompt 阶段几乎全是"
                  + "缓存开销，算进去会出现十几 tok/s 的假数（分子只数新增 token，分母却含全部开销）。")
@@ -293,6 +349,8 @@ final class CatalogRowView: NSView {
     private let dot = NSView()
     private let titleLabel = dkLabel("", font: DS.text(12.5, .medium), color: DS.ink)
     private let subLabel = dkLabel("", font: DS.caption, color: DS.inkSecondary)
+    /// 策略摘要单独一行（最多 1 行截断）；统计 / 目录行放 subLabel（最多 2 行换行，G279）
+    private let policyLabel = dkLabel("", font: DS.caption, color: DS.inkSecondary)
     private let sizeLabel = dkLabel("", font: DS.captionMono, color: DS.inkSecondary, align: .right)
     private let estLabel = dkLabel("", font: DS.captionMono, color: DS.inkSecondary, align: .right)
     private let pill = Pill("—")
@@ -353,9 +411,16 @@ final class CatalogRowView: NSView {
         // wraps + truncatesLastVisibleLine 才会有「第二行末尾省略号」；
         // 只设 wraps 会在词中间硬切（实测长模型名会在连字符处被切掉后半段）。
         titleLabel.cell?.truncatesLastVisibleLine = true
+        policyLabel.setContentCompressionResistancePriority(.init(300), for: .horizontal)
+        policyLabel.maximumNumberOfLines = 1
+        policyLabel.lineBreakMode = .byTruncatingTail
         subLabel.setContentCompressionResistancePriority(.init(300), for: .horizontal)
+        // 统计行可换行（最多 2 行）：窄卡片（236–269 pt）也能把「累计运行 / 访问 / 输入 / 输出」看全
         subLabel.maximumNumberOfLines = 2
         subLabel.lineBreakMode = .byTruncatingTail
+        subLabel.usesSingleLineMode = false
+        subLabel.cell?.wraps = true
+        subLabel.cell?.truncatesLastVisibleLine = true
         stateLabel.maximumNumberOfLines = 1
         stateLabel.lineBreakMode = .byTruncatingTail
 
@@ -382,7 +447,8 @@ final class CatalogRowView: NSView {
         let titleRow = dkHStack([categoryBadge, dot, titleLabel, dkSpacer(), pill], spacing: 6)
         let metaRow = dkHStack([categoryLabel, sizeLabel, estLabel, dkSpacer()], spacing: 8)
         let buttonRow = dkHStack([policyButton, dkSpacer(), launchButton, stopButton], spacing: 6)
-        let content = dkVStack([titleRow, subLabel, metaRow, stateLabel], spacing: 4)
+        let content = dkVStack([titleRow, policyLabel, subLabel, metaRow, stateLabel], spacing: 4)
+        policyLabel.isHidden = true
         stateLabel.isHidden = true
         addSubview(watermark)        // 先加 = 在最底层，内容压在水印上
         watermark.wantsLayer = true
@@ -435,7 +501,7 @@ final class CatalogRowView: NSView {
 
     func update(entry: CatalogEntry, fit: FitLevel, action: ModelActionRunner.State?,
                 policy: HubPolicyEntry? = nil, metric: RuntimeMetric? = nil,
-                compact: Bool = false) {
+                compact: Bool = false, lifetime: LifetimeStats? = nil) {
         titleLabel.stringValue = entry.title
         // 副标题固定结构：
         //   第一行 = 策略摘要（没有策略时退化为目录）
@@ -450,6 +516,23 @@ final class CatalogRowView: NSView {
         var tip = entry.subtitle
         if !entry.parts.isEmpty && entry.category != .part {
             tip += "\n含 " + entry.parts.joined(separator: "、")
+        }
+        // 累计统计行（DESIGN §3.37 · 2026-12-23 用户令）：文本模型的卡片显示
+        // 累计运行时间 · 累计访问次数 · 累计输入 / 输出量（跨加载 / 跨重启持久化）。
+        // 媒体模型仍按 §3.4 的媒体行显示，不显示 token 项。
+        var lifeLine: String?
+        var lifeTip: String?
+        if let s = lifetime, metric?.media == nil {
+            var bits: [String] = []
+            if s.runningSeconds >= 1 { bits.append("累计运行 " + shortUptime(s.runningSeconds)) }
+            if s.requests > 0 { bits.append("访问 \(s.requests) 次") }
+            if s.tokensIn > 0 || s.tokensOut > 0 {
+                bits.append("输入 \(compactCount(s.tokensIn))/输出 \(compactCount(s.tokensOut))")
+            }
+            if !bits.isEmpty {
+                lifeLine = bits.joined(separator: " · ")
+                lifeTip = "累计统计（跨加载 / 跨重启）：运行 \(shortUptime(s.runningSeconds)) · 访问 \(s.requests) 次 · 输入 \(s.tokensIn) / 输出 \(s.tokensOut) token"
+            }
         }
         // 「池内」的卡显示运行指标，「池外」的卡显示目录 —— 同一张卡的两个形态，
         // 不额外增加行数（卡片高度固定，多一行会挤掉按钮）。
@@ -467,14 +550,18 @@ final class CatalogRowView: NSView {
             }
             if !bits.isEmpty { metricLine = bits.joined(separator: " · ") }
         }
-        let secondLine = metricLine ?? dirLine
+        let secondLine = lifeLine ?? metricLine ?? dirLine
+        // 策略摘要单独一行（截断），统计 / 目录行另用一个可换行的 label（G279）：
+        // 窄卡片上累计统计换行显示完整，不再在「输入…」处被截断。
         if let policyLine = HubPolicies.summary(for: entry) {
-            subLabel.stringValue = policyLine + "\n" + secondLine
+            policyLabel.stringValue = policyLine
             tip = (HubPolicies.fullSummary(for: entry) ?? "") + "\n" + tip
         } else {
-            subLabel.stringValue = secondLine
+            policyLabel.stringValue = ""
         }
-        if metricLine != nil, let mt = metric {
+        subLabel.stringValue = secondLine
+        if let lifeTip = lifeTip { tip += "\n" + lifeTip }
+        if (metricLine != nil || lifeLine != nil), let mt = metric {
             var detail: [String] = []
             if let md = mt.media {
                 detail.append(contentsOf: mediaDetailLines(md).prefix(2))
@@ -482,6 +569,7 @@ final class CatalogRowView: NSView {
                 if let p = mt.displayPrefillTokS {
                     detail.append(String(format: "prefill %.0f tok/s", p))
                 }
+                if let d = mt.displayDecodeTokS { detail.append(String(format: "decode %.0f tok/s", d)) }
                 if let c = mt.prefillTokS { detail.append(String(format: "自加载累计 %.0f tok/s", c)) }
                 if let t2 = mt.ttftAvgS { detail.append(String(format: "TTFT %.2fs", t2)) }
                 if mt.tokensOut > 0 {
@@ -492,7 +580,9 @@ final class CatalogRowView: NSView {
             tip += "\n（目录：\(entry.subtitle)）"
         }
         subLabel.toolTip = tip
+        policyLabel.toolTip = tip
         // 紧凑方块（小模型）：藏副标题，让方块真的只占一小块
+        policyLabel.isHidden = compact || policyLabel.stringValue.isEmpty
         subLabel.isHidden = compact
         sizeLabel.stringValue = entry.diskGB > 0.01 ? String(format: "盘 %.1f GB", entry.diskGB) : "盘 —"
         estLabel.stringValue = entry.estMemGB > 0.01 ? String(format: "≈%.1f GB", entry.estMemGB) : "—"
@@ -826,11 +916,20 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private var segment: NSSegmentedControl!
     private var homePage: PageView!
     private var managerPage: PageView!
+    /// G333（2026-12-24 用户令）：对外接入二级页——由顶栏「对外接入」按钮进入，不再挂在 AI中枢卡片流里
+    private var accessPage: PageView!
+    private var accessEntryButton: NSButton!
+    private var accessHeaderRow: NSView!
+    /// 二级页是否打开（默认 false）；页签切换 / 收起仪表盘 / 返回按钮都会关掉它
+    private var accessOpen = false
     private var headerStatus: NSTextField!
 
     // ---- 数据 ----
     var sampleProvider: (() -> Sample)?
     private let procSampler = ProcessSampler()
+    // G373：进程榜采样（ps / libproc）在后台串行队列跑，同一时刻只跑一拍
+    private let procSampleQueue = DispatchQueue(label: "dk.processSampler", qos: .utility)
+    private var procSampleInFlight = false
     private let watcher = EngineWatcher()
     private let metricsStore = MetricsStore()
     private let inventory = ModelInventory()
@@ -866,7 +965,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     /// 自检截图时冻结后台探测/扫盘：注入的演示数据不会被真实数据在两秒内覆盖
     private var selfCheckFrozen = false
 
-    // ---- 首页视图 ----
+    // ---- 资源管理器页视图 ----
     private let cpuTile = StatTile(caption: "CPU 占用")
     private let gpuTile = StatTile(caption: "GPU 占用")
     private let memTile = StatTile(caption: "内存占用")
@@ -874,14 +973,94 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private var memBar = StackedBar()
     private var memLegend: NSTextField!
     private var memFootnote: NSTextField!
-    private var homeModelRows: [ModelLineView] = []
-    private var homeModelFoot: NSTextField!
     private var procLines: [[ProcLineView]] = [[], [], []]
 
-    // ---- AI 管理页视图 ----
-    private let runtimeCard = CardView(title: "模型运行时", subtitle: "内存里正在跑的模型")
+    // ---- 顶部常驻区（App 级，不随页签切换）：模型运行时（2026-12-23 用户令 · DESIGN §3.39）----
+    // G303（2026-12-23 用户令②③）：标题居中；副标题「内存里正在跑的模型」删除。
+    private let runtimeCard = CardView(title: "模型运行时", centerTitle: true)
     private var runtimeRows: [String: RuntimeRowView] = [:]
     private var runtimeEmpty: NSTextField!
+
+    // ---- 紧凑仪表盘模式（2026-12-23 用户令 · G293 重做 · DESIGN §3.40）----
+    /// 默认 false = 详细卡片；true = 页面区收缩为各页自己的仪表盘（持久化 dk.compactDash）
+    private var compactDash = UserDefaults.standard.bool(forKey: "dk.compactDash")
+    /// 顶部常驻区（header → 运行时卡）与箭头按钮的引用：拟合高度要读它们的 frame 高度
+    private var headerRowView: NSView!
+    private var dashArrowButton: NSButton!
+    // G355（2026-12-27 用户令）：收起态 ▾ 放到仪表盘卡片正下方（窗口底边居中）；两套约束互斥切换
+    private var cArrowTopRuntime: NSLayoutConstraint!
+    private var cArrowBottomRoot: NSLayoutConstraint!
+    private var cPagesTopArrow: NSLayoutConstraint!
+    private var cPagesTopRuntime: NSLayoutConstraint!
+    private var pageBottomsRoot: [NSLayoutConstraint] = []
+    private var pageBottomsArrow: [NSLayoutConstraint] = []
+    /// root 视图引用：离屏截图把 contentView 从窗口摘下来直接设帧时，拟合还要靠它
+    private var rootView: NSView!
+    private var homeDashPage: PageView!
+    private var dashCard: CardView!   // G369：收起态「去白底板」要调 setFlush
+    private var managerDashPage: PageView!
+    // 资源管理器仪表盘：三个圆表盘 + 竖条余量表 + 单行进程摘要（G293 用户令③⑤）
+    // G366（2026-12-27 用户令）：小盘名称改 CPU / GPU（写在下端缺口）
+    private let dashDialC = DashDialView(caption: "CPU")
+    private let dashDialG = DashDialView(caption: "GPU")
+    private let dashDialM = DashDialView(caption: "MEM")
+    private let dashFuelGauge = DashFuelGaugeView()
+    private var dashProcSummaryLabel: NSTextField!
+    // G303（2026-12-23 用户令①）：响应式仪表行——整行铺满 + 名称三档（窄隐藏/中2行/宽1行）
+    private let dashNameC = dkLabel("", font: DS.text(13, .medium), color: DS.ink)
+    private let dashNameG = dkLabel("", font: DS.text(13, .medium), color: DS.ink)
+    private let dashNameM = dkLabel("", font: DS.text(13, .medium), color: DS.ink)
+    private var dashGaugeRow: NSStackView!
+    /// 当前响应式档位缓存（0=窄 <560 / 1=中 560..<780 / 2=宽 ≥780，按卡片内容宽）；-1=未定
+    private var dashTier = -1
+    // AI中枢仪表盘：横向池条带 + 缩写读数行（G293 用户令④⑤）
+    private let dashPoolBand = DashPoolBandView()
+    // G356（2026-12-27 用户令）：两页仪表盘合一——中央内存圆弧仪表 + 打开对外接入前记住的页面
+    private let dashMemArch = DashMemArchView()
+    // G357（2026-12-27 用户令）：表盘随卡片宽等比缩放——三条尺寸约束由 updateDashResponsive 改常量
+    private var cDialCW: NSLayoutConstraint!
+    private var cDialGW: NSLayoutConstraint!
+    private var cArchW: NSLayoutConstraint!
+    private var dashRespW: CGFloat = -1
+    // G359（2026-12-27 用户令）：收起态＝单一方形仪表盘——模型运行时并入四角
+    // （TL 模型名+状态 / TR 显存+卸载 / BL 运行时长+请求 / BR prefill+decode），不再单挂“模型运行时”卡
+    private var dashSideL: NSView!
+    private var dashSideR: NSView!
+    // G367（2026-12-27 用户令）：左上＝驻留模型列表（变色圆点 + 简写名逐行；选中行更大更深）
+    private var dashModelList: NSStackView!
+    private var dashSelectedModelID: String?
+    private var dashMemGBLabel: NSTextField!
+    private var dashStopButton: NSButton!
+    private var dashUptimeLabel: NSTextField!
+    private var dashReqLabel: NSTextField!
+    private var dashPrefillLabel: NSTextField!
+    private var dashDecodeLabel: NSTextField!
+    private var dashConcLabel: NSTextField!   // G367：LLM 多并发时右下显示「并发 N 路」
+    private var cDashBodyH: NSLayoutConstraint!
+    private var cDialCY: NSLayoutConstraint!
+    private var cDialGY: NSLayoutConstraint!
+    private var cPagesTopHeader: NSLayoutConstraint!
+    // G362（2026-12-27 用户令）：收起态无窗口标题栏 —— 抬头两套位（CGM 隐藏、Dockolate 在红绿灯右侧）、▾ 挪到顶部中央
+    private var cHeaderTopDetail: NSLayoutConstraint!
+    private var cHeaderLeadDetail: NSLayoutConstraint!
+    private var cHeaderTopCompact: NSLayoutConstraint!
+    private var cHeaderLeadCompact: NSLayoutConstraint!
+    private var cArrowTopRoot: NSLayoutConstraint!
+    private var dashRuntimeID: String?
+    private var accessBackButton: NSButton!
+    private var accessReturnSegment = 1
+    private var dashPoolRowLeft: NSTextField!
+    private var dashPoolRowRight: NSTextField!
+    private var dashRunLabel: NSTextField!
+    private var dashGroupLabel: NSTextField!
+    /// 进入仪表盘前的详细态内容高度（退出时恢复 · G293 用户令②）
+    private var detailContentHeight: CGFloat = 0
+    /// G360（2026-12-27 用户令）：进收起态前的详细态内容宽度（退出时一并还原）
+    private var detailContentWidth: CGFloat = 0
+    /// 离屏截图显式给了 --shot-height ⇒ 尊重它，不做自适应拟合
+    var shotHeightExplicit = false
+
+    // ---- AI中枢页视图 ----
     private let catalogCard = CardView(title: "模型管理器", subtitle: "")
     private let poolCard = CardView(title: "内存蓄水池", subtitle: "池内＝已驻留与空闲（绿）· 浮出池口＝红 · 右侧小箱＝未载入内存的权重")
     private let poolBar = MemoryReservoirView()
@@ -900,14 +1079,41 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private var modelSort = ModelSort(rawValue: UserDefaults.standard.integer(forKey: "dk.sortModels")) ?? .usage
     private var engineSortPopup: NSPopUpButton!
     private var modelSortPopup: NSPopUpButton!
-    /// 跨重启累计的调用次数（引擎重启后计数归零，这里按增量累加，排序才不会被会话割断）
-    private var usageCounts: [String: Int] = (UserDefaults.standard.dictionary(forKey: "dk.usageCounts") as? [String: Int]) ?? [:]
-    /// 上一次看到的引擎侧请求数，用来算增量
-    private var lastSeenRequests: [String: Int] = [:]
+    /// 跨加载 / 跨重启的模型累计统计（DESIGN §3.37）：累计运行时间 / 访问次数 / 输入输出量
+    private let lifetimeStore = LifetimeStatsStore()
+    /// 演示数据用的累计统计（仅 `--shot-manager --demo-models` 注入，不落盘）
+    private var demoLifetime: [String: LifetimeStats] = [:]
+    /// `--shot-manager` 等离屏验收进程：不写回 UserDefaults（避免和 GUI 抢写累计统计）
+    var persistLifetime = true
+    /// G363：主窗口是否可见（AppDelegate 启动兜底判据；别拿其它 NSWindow 的可见性代替）
+    var isMainWindowVisible: Bool { window?.isVisible ?? false }
     private let workgroupCard = CardView(title: "工作组", subtitle: "一起拉起 / 一起停")
     private var workgroupRows: [String: WorkgroupRowView] = [:]
     private var workgroupEmpty: NSTextField!
     private let sheet = WorkgroupSheet()
+
+    // ---- 对外接入（G333 · 2026-12-24 用户令：顶部按钮 + 二级页；AI中枢页序回到 蓄水池 → 管理器 → 工作组）----
+    private let accessCard = CardView(title: "对外接入", subtitle: "OpenAI 兼容接口")
+    private var accessHostPopup: NSPopUpButton!
+    private var accessStatus: NSTextField!
+    private var accessRestart: NSButton!
+    private var accessBaseRows = NSStackView()
+    private var accessBaseFingerprint = ""
+    private var accessKeysList = NSStackView()
+    private var accessKeysEmpty: NSTextField!
+    private var accessKeyNote: NSTextField!
+    private var accessKeysFingerprint = ""
+    /// `--demo-models` 注入的演示 Key（假前缀，⛔ 不写真实 provider-keys.json）
+    private var demoKeys: [KeyEntry] = []
+    private let accessKeySheet = AccessKeySheet()
+
+    // ---- 模型目录（G335 · 2026-12-24 用户令：对外接入二级页一屏取齐配置信息）----
+    private var accessModelsList = NSStackView()
+    private var accessModelsEmpty: NSTextField!
+    private var accessModelNote: NSTextField!
+    private var accessModelsFingerprint = ""
+    /// `--demo-models` 注入的演示模型目录（假 id / 显示名 / 容量，⛔ 真实模型名与真实容量不出现）
+    private var demoCatalog = ProviderCatalog(source: "demo")
 
     // ============================================================
     // MARK: 生命周期
@@ -916,6 +1122,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     func show() {
         if window == nil { build() }
         guard let w = window else { return }
+        // G360（2026-12-27 用户令）：收起态启动 → 默认小方形、贴屏幕右上角（仪表＝一角小组件）
+        if compactDash { placeCompactAtCorner() }
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         start()
@@ -969,10 +1177,16 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// 仅自检用：按指定宽度渲染，验收卡片流的换列行为
+    /// 离屏截图强制宽度（setShotWidth 记下来）：显示期布局会把窗口压到内容最小宽，渲染时按它强制
+    var shotWidthForce: CGFloat = 0
+
+    /// 仅自检用：按指定宽度渲染，验收卡片流的换列行为。
+    /// G293：仪表盘态不写死 900 高——设宽后按当前仪表盘页拟合窗口高度（用户令②）。
     func setShotWidth(_ width: CGFloat) {
+        shotWidthForce = width
         window?.setContentSize(NSSize(width: width, height: 900))
         window?.layoutIfNeeded()
+        if compactDash { fitWindowToDashboard() }
     }
 
     func show(page: Int) {
@@ -1003,6 +1217,40 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         windowIsClosed = true
     }
 
+    /// G303：窗口宽度变化时刷新仪表盘名称档位（只改 hidden/文本/行距，不重建卡）。
+    /// G370（2026-12-27 用户令）：修「窗口只能拉大不能拉小」。AppKit 受 Auto Layout 内容最小宽影响，会把拖动中的
+    /// frameSize 钳成**当前宽**（只能放大）；这里按鼠标到左右缘的距离反推目标宽并返回（左缘拖：右缘−鼠标x；右缘拖：鼠标x−左缘），
+    /// 同时预先把环盘宽度常量换成目标宽的度量，拖完 windowDidResize → updateDashResponsive / fitWindowToDashboard 收尾。
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard compactDash && !accessOpen else { return frameSize }
+        let f = sender.frame
+        let mouse = NSEvent.mouseLocation
+        var w = frameSize.width
+        let dLeft = abs(mouse.x - f.minX)
+        let dRight = abs(mouse.x - f.maxX)
+        if dLeft < 48 && dLeft <= dRight {
+            w = f.maxX - mouse.x
+        } else if dRight < 48 {
+            w = mouse.x - f.minX
+        }
+        w = max(420, w.rounded())
+        let wc = max(0, w - 2 * DS.pageInsetCompact)
+        if wc >= 200 {
+            let m = dashInstrumentMetrics(cardWidth: wc)
+            cDialCW.constant = m.dialW
+            cDialGW.constant = m.dialW
+            cArchW.constant = m.archW
+            cDashBodyH.constant = m.bodyH
+        }
+        return NSSize(width: w, height: frameSize.height)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        updateDashResponsive()
+        // G353：仪表盘态宽度变化会改变拟合高（圆盘名称档位/换行）⇒ 重新贴高并保持高度锁
+        if compactDash && !shotHeightExplicit { fitWindowToDashboard() }
+    }
+
     // ============================================================
     // MARK: 搭界面
     // ============================================================
@@ -1023,44 +1271,113 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         root.wantsLayer = true
         root.layer?.backgroundColor = DS.pageBG.cgColor
         w.contentView = root
+        rootView = root
 
-        // ---- 顶部：标题 + 页面切换 ----
+        // ---- 顶部：标题 + 状态 + 对外接入入口 + 页面切换 ----
+        // G333（2026-12-24 用户令）：对外接入移出 AI中枢卡片流 ⇒ 顶部常显入口按钮（页签左侧），点开二级页。
+        // 最小宽 420：压缩 headerStatus（CR 1）、标题/入口/页签不可压（required），不改页签宽度、不隐藏入口。
         let title = dkLabel("Dockolate", font: DS.text(15, .semibold), color: DS.ink)
+        title.setContentCompressionResistancePriority(.required, for: .horizontal)
+        title.setContentHuggingPriority(.required, for: .horizontal)
         headerStatus = dkLabel("", font: DS.caption, color: DS.inkTertiary)
-        segment = NSSegmentedControl(labels: ["首页", "AI 管理"], trackingMode: .selectOne,
+        headerStatus.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        headerStatus.lineBreakMode = .byTruncatingTail
+        accessEntryButton = NSButton(title: "对外接入", target: self, action: #selector(accessEntryTapped))
+        accessEntryButton.bezelStyle = .rounded
+        accessEntryButton.controlSize = .small
+        accessEntryButton.font = DS.text(11)
+        accessEntryButton.toolTip = "本地服务供应：Base URL · API Key"
+        accessEntryButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        accessEntryButton.setContentHuggingPriority(.required, for: .horizontal)
+        segment = NSSegmentedControl(labels: ["资源管理器", "AI中枢"], trackingMode: .selectOne,
                                      target: self, action: #selector(segmentChanged))
         segment.selectedSegment = 0
         segment.segmentStyle = .rounded
         segment.translatesAutoresizingMaskIntoConstraints = false
-        segment.setWidth(96, forSegment: 0)
-        segment.setWidth(96, forSegment: 1)
+        segment.setWidth(104, forSegment: 0)
+        segment.setWidth(104, forSegment: 1)
 
-        let header = dkHStack([title, headerStatus, dkSpacer(), segment], spacing: 10)
-        root.addSubview(header)
+        // G293 用户令①：仪表盘切换按钮从顶栏移到运行时卡正下方（▴/▾ 箭头，见 build() 约束区）
+        headerRowView = dkHStack([title, headerStatus, dkSpacer(minWidth: 4), accessEntryButton, segment], spacing: 8)
+        root.addSubview(headerRowView)
 
         homePage = PageView()
         managerPage = PageView()
         managerPage.isHidden = true
+        accessPage = PageView()
+        accessPage.isHidden = true
         root.addSubview(homePage)
         root.addSubview(managerPage)
+        root.addSubview(accessPage)
+
+        homeDashPage = PageView()
+        managerDashPage = PageView()
+        homeDashPage.isHidden = true
+        managerDashPage.isHidden = true
+        root.addSubview(homeDashPage)
+        root.addSubview(managerDashPage)
+
+        // 顶部常驻区：模型运行时（2026-12-23 用户令 · DESIGN §3.39）——挂在页签下方、页面滚动区上方，
+        // 不随页签切换；页面滚动内容从它下面开始（经箭头按钮：运行时卡底 +4 → 箭头高 20 → +4）。
+        root.addSubview(runtimeCard)
+
+        // G293 用户令①：展开/收起箭头按钮——运行时卡正下方居中，两态常显（详细态 ▴ / 仪表盘态 ▾）。
+        dashArrowButton = NSButton(title: compactDash ? "▾" : "▴",
+                                   target: self, action: #selector(toggleDash(_:)))
+        dashArrowButton.bezelStyle = .rounded
+        dashArrowButton.controlSize = .small
+        dashArrowButton.font = DS.text(12, .semibold)
+        dashArrowButton.translatesAutoresizingMaskIntoConstraints = false   // G293：吃 centerX/top/宽高约束（默认 true 会拿陈旧帧摆位）
+        root.addSubview(dashArrowButton)
 
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: DS.pageInset),
-            header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -DS.pageInset),
-            homePage.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
+            // G363：headerRow 的 top/leading 移出数组 —— 改为两套可切换约束（cHeaderTopDetail/LeadDetail ↔ Compact），不再与收起态 78 冲突
+            headerRowView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -DS.pageInset),
+            runtimeCard.topAnchor.constraint(equalTo: headerRowView.bottomAnchor, constant: 12),
+            runtimeCard.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: DS.pageInset),
+            runtimeCard.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -DS.pageInset),
+            dashArrowButton.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            dashArrowButton.widthAnchor.constraint(equalToConstant: 34),
+            dashArrowButton.heightAnchor.constraint(equalToConstant: 20),
             homePage.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             homePage.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            homePage.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             managerPage.topAnchor.constraint(equalTo: homePage.topAnchor),
             managerPage.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             managerPage.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            managerPage.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            accessPage.topAnchor.constraint(equalTo: homePage.topAnchor),
+            accessPage.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            accessPage.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            homeDashPage.topAnchor.constraint(equalTo: homePage.topAnchor),
+            homeDashPage.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            homeDashPage.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            managerDashPage.topAnchor.constraint(equalTo: homePage.topAnchor),
+            managerDashPage.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            managerDashPage.trailingAnchor.constraint(equalTo: root.trailingAnchor),
         ])
+        // G362（2026-12-27 用户令）：抬头两套位（展开：顶 14 / 左 20；收起无标题栏：顶 8 / 左 78＝红绿灯右侧）
+        cHeaderTopDetail = headerRowView.topAnchor.constraint(equalTo: root.topAnchor, constant: 14)
+        cHeaderLeadDetail = headerRowView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: DS.pageInset)
+        cHeaderTopCompact = headerRowView.topAnchor.constraint(equalTo: root.topAnchor, constant: 8)
+        cHeaderLeadCompact = headerRowView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 78)
+        NSLayoutConstraint.activate([cHeaderTopDetail, cHeaderLeadDetail])
+        // G355：两套按钮/页面约束（详细态：▴ 在运行时卡下方、页面在 ▴ 下方；收起态：页面紧跟运行时卡、▾ 在仪表盘卡下方贴窗口底）
+        cArrowTopRuntime = dashArrowButton.topAnchor.constraint(equalTo: runtimeCard.bottomAnchor, constant: 4)
+        cArrowBottomRoot = dashArrowButton.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8)
+        cArrowTopRoot = dashArrowButton.topAnchor.constraint(equalTo: root.topAnchor, constant: 8)   // G362：收起态 ▾ 到顶部中央
+        cPagesTopArrow = homePage.topAnchor.constraint(equalTo: dashArrowButton.bottomAnchor, constant: 4)
+        cPagesTopRuntime = homePage.topAnchor.constraint(equalTo: runtimeCard.bottomAnchor, constant: 4)
+        cPagesTopHeader = homePage.topAnchor.constraint(equalTo: headerRowView.bottomAnchor, constant: 2)   // G369（2026-12-27 用户令）：仪表贴近顶部按钮（原 12）
+        for p in [homePage, managerPage, accessPage, homeDashPage, managerDashPage].compactMap({ $0 }) {
+            pageBottomsRoot.append(p.bottomAnchor.constraint(equalTo: root.bottomAnchor))
+            pageBottomsArrow.append(p.bottomAnchor.constraint(equalTo: dashArrowButton.topAnchor, constant: -4))
+        }
+        NSLayoutConstraint.activate([cArrowTopRuntime, cPagesTopArrow] + pageBottomsRoot)
 
         buildHome()
         buildManager()
-        window = w
+        buildDashboards()
+        window = w   // G362：先挂窗口再 applyDashVisibility（去掉标题栏的 chrome 切换要 window）
+        applyDashVisibility()
     }
 
     private func buildHome() {
@@ -1082,18 +1399,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         memCard.addRow(memLegend)
         homePage.addCard(memCard)
 
-        // 3) 本机 AI 模型
-        let modelCard = CardView(title: "本机 AI 模型", subtitle: "按内存占用排序")
-        for _ in 0..<5 {
-            let row = ModelLineView()
-            modelCard.addRow(row)
-            homeModelRows.append(row)
-        }
-        homeModelFoot = dkLabel("", font: DS.caption, color: DS.inkTertiary)
-        modelCard.addRow(homeModelFoot)
-        homePage.addCard(modelCard)
-
-        // 4) 进程三榜
+        // 3) 进程三榜（原「本机 AI 模型」卡已移除：内容由顶部常驻模型运行时覆盖 · 2026-12-23 用户令）
         let procCard = CardView(title: "进程排行", subtitle: "CPU / GPU / 内存")
         let headers = ["CPU 占用最高", "GPU 占用最高（单卡占比）", "内存占用最高"]
         var cols: [NSView] = []
@@ -1116,15 +1422,14 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     private func buildManager() {
-        // 1) 运行时
-        runtimeEmpty = dkLabel("内存里没有正在运行的本地模型。用下面的管理器拉起一个。",
+        // 顶部常驻运行时卡的空态（卡片本体在 build() 里挂到 root；2026-12-23 用户令 · DESIGN §3.39）
+        runtimeEmpty = dkLabel("内存里没有正在运行的本地模型。到「AI中枢」的模型管理器拉起一个。",
                                font: DS.caption, color: DS.inkTertiary, wrap: true)
         runtimeCard.addRow(runtimeEmpty)
-        // 页序：蓄水池 → 运行时 → 管理器 → 工作组（2026-11-02 用户令：蓄水池放最上面）
+        // AI中枢页序：内存蓄水池 → 模型管理器 → 工作组（2026-11-02 用户令：蓄水池放最上面）
         managerPage.addCard(poolCard)
-        managerPage.addCard(runtimeCard)
 
-        // 2) 模型管理器
+        // 1) 模型管理器
         catalogHeader = dkLabel("", font: DS.captionMono, color: DS.inkSecondary, wrap: true)
         catalogCard.addRow(catalogHeader)
         // 排序选择器：选择记进 UserDefaults，下次开机保持
@@ -1159,6 +1464,12 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         // 蓄水池已经在这一页最上面（见本方法开头的 addCard 顺序），这里只补内容
         managerPage.addCard(catalogCard)
 
+        // 2) 对外接入（G333 · 2026-12-24 用户令：移出 AI中枢卡片流 ⇒ 顶部「对外接入」按钮 + 独立二级页；
+        //    本页卡片流到此只剩 内存蓄水池 → 模型管理器 → 工作组）
+        buildAccessCard()
+        accessPage.addCard(accessHeaderRow)
+        accessPage.addCard(accessCard)
+
         // 3) 工作组
         let add = NSButton(title: "＋ 新建", target: self, action: #selector(addGroupTapped))
         add.bezelStyle = .rounded
@@ -1172,14 +1483,1014 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     // ============================================================
+    // MARK: 对外接入卡（G287 · P1-B · DESIGN §3.41）
+    // ============================================================
+
+    private func buildAccessCard() {
+        // ---- 二级页页头：返回「‹ AI中枢」+ 标题「本地服务供应」（G333）----
+        let back = NSButton(title: "‹ AI中枢", target: self, action: #selector(accessBackTapped))
+        back.bezelStyle = .rounded
+        back.controlSize = .small
+        back.font = DS.text(11)
+        back.toolTip = "返回 AI中枢"
+        accessBackButton = back   // G356：标题随「进入前页面」更新
+        let pageTitle = dkLabel("本地服务供应", font: DS.text(15, .semibold), color: DS.ink)
+        accessHeaderRow = dkHStack([back, pageTitle, dkSpacer()], spacing: 10)
+
+        // ---- 服务区 ----
+        accessHostPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        accessHostPopup.addItems(withTitles: ["仅本机（127.0.0.1）", "局域网（0.0.0.0）"])
+        accessHostPopup.controlSize = .small
+        accessHostPopup.target = self
+        accessHostPopup.action = #selector(accessHostChanged)
+        accessCard.addRow(dkHStack([dkLabel("绑定方式", font: DS.text(11), color: DS.inkSecondary),
+                                    accessHostPopup, dkSpacer()], spacing: 8))
+
+        // Base URL 行（updateAccessCard 按指纹重建：回环恒显 + 每个内网 IPv4 一行）
+        accessCard.addRow(dkLabel("Base URL", font: DS.text(11), color: DS.inkSecondary))
+        accessBaseRows.orientation = .vertical
+        accessBaseRows.alignment = .leading
+        accessBaseRows.spacing = 3
+        accessCard.addRow(accessBaseRows)
+
+        // 生效状态行 + 重启中枢按钮（常显；按条件禁用，理由进 tooltip）
+        accessStatus = dkLabel("", font: DS.caption, color: DS.inkTertiary, wrap: true)
+        accessRestart = NSButton(title: "重启中枢服务", target: self, action: #selector(accessRestartTapped))
+        accessRestart.bezelStyle = .rounded
+        accessRestart.controlSize = .small
+        accessRestart.font = DS.text(11)
+        accessCard.addRow(dkHStack([accessStatus, dkSpacer(), accessRestart], spacing: 8))
+
+        // API 协议（G335：DSH「自定义提供方」同名标签；tooltip 说明是 OpenAI Chat Completions）
+        let protoTag = dkLabel("API 协议", font: DS.text(11), color: DS.inkSecondary)
+        protoTag.toolTip = "OpenAI Chat Completions 协议"
+        let protoValue = dkLabel("openai-completions", font: DS.monospace(11), color: DS.ink)
+        protoValue.isSelectable = true
+        protoValue.toolTip = "OpenAI Chat Completions 协议"
+        let protoCopy = NSButton(title: "复制", target: self, action: #selector(accessCopyProtocolTapped(_:)))
+        protoCopy.bezelStyle = .rounded
+        protoCopy.controlSize = .small
+        protoCopy.font = DS.text(11)
+        protoCopy.toolTip = "复制协议 openai-completions（OpenAI Chat Completions）"
+        accessCard.addRow(dkHStack([protoTag, protoValue, dkSpacer(), protoCopy], spacing: 8))
+
+        accessCard.addRow(dkLabel("客户端：协议 openai-completions · Base URL 带 /v1 · 模型「获取可用模型」或按下表手填",
+                                  font: DS.caption, color: DS.inkSecondary, wrap: true))
+
+        // ---- Key 区 ----
+        let newKey = NSButton(title: "＋ 新建 Key", target: self, action: #selector(accessNewKeyTapped))
+        newKey.bezelStyle = .rounded
+        newKey.controlSize = .small
+        newKey.font = DS.text(11)
+        accessCard.headerRow.insertArrangedSubview(newKey, at: 2)
+        accessCard.addRow(dkLabel("Key", font: DS.section, color: DS.inkTertiary))
+        accessKeysEmpty = dkLabel("还没有 Key。新建一个，局域网设备就能直接连上本机的模型。",
+                                  font: DS.caption, color: DS.inkTertiary, wrap: true)
+        accessCard.addRow(accessKeysEmpty)
+        accessKeysList.orientation = .vertical
+        accessKeysList.alignment = .leading
+        accessKeysList.spacing = 4
+        accessCard.addRow(accessKeysList)
+        accessKeyNote = dkLabel("", font: DS.caption, color: DS.inkTertiary)
+        accessKeyNote.isHidden = true
+        accessCard.addRow(accessKeyNote)
+
+        // ---- 模型目录（G335：与 GET /v1/models 默认 scope=selectable 同集合同顺序，显示名同一 displayLabel）----
+        accessCard.addRow(dkLabel("模型目录", font: DS.section, color: DS.inkTertiary))
+        accessModelsEmpty = dkLabel("还没有对外模型（registry 中没有 exposed 的 main 模型）",
+                                    font: DS.caption, color: DS.inkTertiary, wrap: true)
+        accessCard.addRow(accessModelsEmpty)
+        accessModelsList.orientation = .vertical
+        accessModelsList.alignment = .leading
+        accessModelsList.spacing = 10
+        accessCard.addRow(accessModelsList)
+        accessModelNote = dkLabel("", font: DS.caption, color: DS.inkTertiary)
+        accessModelNote.isHidden = true
+        accessCard.addRow(accessModelNote)
+    }
+
+    /// 每轮 refresh() 调：状态行 / Base URL / Key 行都按指纹增量重建，避免 3 秒一次全量刷。
+    private func updateAccessCard() {
+        let catalog = ProviderCatalog.load()
+        let configHost = catalog.config.host
+        let port = catalog.config.port > 0 ? catalog.config.port : 8010
+
+        // 绑定方式下拉与当前配置同步（selectItem 不触发 action）
+        let wantIdx = configHost == "0.0.0.0" ? 1 : 0
+        if accessHostPopup.indexOfSelectedItem != wantIdx {
+            accessHostPopup.selectItem(at: wantIdx)
+        }
+
+        // Base URL 行：回环恒显；内网 IPv4 逐行（绑回环时灰显 + tooltip）
+        let lanActive = configHost == "0.0.0.0"
+        let ips = lanIPv4s()
+        let baseFP = "\(port)|\(lanActive)|\(ips.joined(separator: ","))"
+        if baseFP != accessBaseFingerprint {
+            accessBaseFingerprint = baseFP
+            for v in accessBaseRows.arrangedSubviews {
+                accessBaseRows.removeArrangedSubview(v)
+                v.removeFromSuperview()
+            }
+            accessBaseRows.addArrangedSubview(baseURLRow("http://127.0.0.1:\(port)/v1", dim: false))
+            for ip in ips {
+                accessBaseRows.addArrangedSubview(baseURLRow("http://\(ip):\(port)/v1", dim: !lanActive))
+            }
+        }
+
+        // 生效状态行：registry 配置值 vs provider.json 的 bound_host/bound_port（<60s 新鲜才作数）
+        var kind = "unknown"     // active | mismatch | unknown
+        var statusText = "中枢状态未知（provider.json 未更新）"
+        let (boundHostOpt, boundPort, fresh) = readProviderBinding()
+        if fresh, let bh = boundHostOpt, !bh.isEmpty {
+            if bh == configHost && boundPort == port {
+                kind = "active"
+                statusText = "已生效 · \(bh):\(boundPort)"
+            } else {
+                kind = "mismatch"
+                statusText = "配置为 \(configHost):\(port)，当前仍绑 \(bh):\(boundPort) —— 重启中枢后生效"
+            }
+        }
+        accessStatus.stringValue = statusText
+
+        // 重启按钮：只在「配置与生效不一致」时启用；再过在途闸门
+        if selfCheckFrozen {
+            accessRestart.isEnabled = false
+            accessRestart.toolTip = "中枢状态未知（演示模式）"
+        } else if kind != "mismatch" {
+            accessRestart.isEnabled = false
+            accessRestart.toolTip = kind == "active"
+                ? "配置与当前生效绑定一致，无需重启"
+                : "中枢状态未知，无法对比配置与生效绑定"
+        } else if let obj = LocalHTTP.json(port: port, path: "/v1/hub/status", timeoutMs: 600) as? [String: Any] {
+            if obj["error"] != nil {
+                accessRestart.isEnabled = false
+                accessRestart.toolTip = "无法读在途请求（需 loopback_no_auth=true）"
+            } else {
+                let inflight = ((obj["models"] as? [[String: Any]]) ?? [])
+                    .reduce(0) { $0 + (($1["inflight"] as? NSNumber)?.intValue ?? 0) }
+                if inflight > 0 {
+                    accessRestart.isEnabled = false
+                    accessRestart.toolTip = "还有 \(inflight) 个在途请求，完成后才能重启"
+                } else {
+                    accessRestart.isEnabled = true
+                    accessRestart.toolTip = "重启中枢服务使新绑定生效（不动在跑模型）"
+                }
+            }
+        } else {
+            // hub 不可达 ⇒ 可点（救活路径）
+            accessRestart.isEnabled = true
+            accessRestart.toolTip = "中枢不可达；点击重启服务尝试救活"
+        }
+
+        // Key 行：只显未吊销；指纹（id+prefix+name+scope+models+allowSwap+revokedAt+lastUsedAt+plaintext）没变不重建
+        let keys = (selfCheckFrozen ? demoKeys : ProviderKeys.load().keys)
+            .filter { $0.revokedAt == nil }
+        let keyFP = keys.map { k in
+            [k.id, k.prefix, k.name, k.scope.rawValue, k.models.joined(separator: ","),
+             k.allowSwap ? "1" : "0", k.revokedAt ?? "-", k.lastUsedAt ?? "-",
+             k.plaintext ?? "-"].joined(separator: "|")
+        }.joined(separator: ";")
+        if keyFP != accessKeysFingerprint {
+            accessKeysFingerprint = keyFP
+            rebuildAccessKeyRows(keys)
+        }
+
+        // 模型目录行：真源 = ProviderCatalog.selectable（与 GET /v1/models 默认 scope=selectable 同集合同顺序）；
+        // `--demo-models` 演示态用注入的假 catalog。指纹含 id/显示名/容量，变了才重建。
+        let models = (selfCheckFrozen ? demoCatalog : catalog).selectable
+        let modelsFP = (selfCheckFrozen ? "demo|" : "real|") + models.map { m in
+            [m.id, m.displayLabel, m.contextWindow.map(String.init) ?? "-",
+             m.maxTokens.map(String.init) ?? "-"].joined(separator: "\u{1F}")
+        }.joined(separator: ";")
+        if modelsFP != accessModelsFingerprint {
+            accessModelsFingerprint = modelsFP
+            rebuildAccessModelRows(models)
+        }
+    }
+
+    /// 模型目录：一块一个模型（显示名 + 复制 ID / ID 等宽可选中可折行 / 双读数），块间留白不用分隔线。
+    private func rebuildAccessModelRows(_ models: [ProviderModel]) {
+        for v in accessModelsList.arrangedSubviews {
+            accessModelsList.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        accessModelsEmpty.isHidden = !models.isEmpty
+        accessModelsList.isHidden = models.isEmpty
+        for m in models {
+            // 行1：显示名（可折行）+ 右侧「复制 ID」
+            let nameLabel = dkLabel(m.displayLabel, font: DS.text(12), color: DS.ink, wrap: true)
+            nameLabel.maximumNumberOfLines = 0
+            nameLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let copy = NSButton(title: "复制 ID", target: self, action: #selector(accessCopyModelIDTapped(_:)))
+            copy.bezelStyle = .rounded
+            copy.controlSize = .small
+            copy.font = DS.text(11)
+            copy.identifier = NSUserInterfaceItemIdentifier("modelcopy:" + m.id)
+            copy.toolTip = "复制模型 ID"
+            copy.setContentHuggingPriority(.required, for: .horizontal)
+            copy.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let row1 = dkHStack([nameLabel, dkSpacer(minWidth: 6), copy], spacing: 8, align: .top)
+
+            // 行2：ID 标签 + 等宽 id（可选中、窄宽折行，⛔ 不缩成省略号/不裁切）
+            let idTag = dkLabel("ID", font: DS.text(11), color: DS.inkSecondary)
+            idTag.setContentHuggingPriority(.required, for: .horizontal)
+            idTag.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let idLabel = dkLabel(m.id, font: DS.monospace(11), color: DS.inkSecondary, wrap: true)
+            idLabel.isSelectable = true
+            idLabel.maximumNumberOfLines = 0
+            idLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let row2 = dkHStack([idTag, idLabel], spacing: 6, align: .top)
+
+            // 行3：双读数（人读量级 + DSH 要填的原始整数；缺失 —）
+            let cap = dkLabel(capacityReading(context: m.contextWindow, maxTokens: m.maxTokens),
+                              font: DS.text(11), color: DS.inkSecondary, wrap: true)
+            cap.maximumNumberOfLines = 0
+
+            let entry = dkVStack([row1, row2, cap], spacing: 3, align: .leading)
+            accessModelsList.addArrangedSubview(entry)
+            entry.widthAnchor.constraint(equalTo: accessModelsList.widthAnchor).isActive = true
+            row1.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+            row2.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+            cap.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+        }
+    }
+
+    /// provider.json 的生效绑定值：返回 (bound_host, bound_port, generated_at 是否 <60s 新鲜)
+    private func readProviderBinding() -> (String?, Int, Bool) {
+        let p = SupportDir.path("provider.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: p)),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (nil, 0, false)
+        }
+        var fresh = false
+        if let gen = root["generated_at"] as? String,
+           let when = ISO8601DateFormatter().date(from: gen) {
+            fresh = Date().timeIntervalSince(when) < 60
+        }
+        let prov = root["provider"] as? [String: Any]
+        let boundHost = prov?["bound_host"] as? String
+        let boundPort = (prov?["bound_port"] as? NSNumber)?.intValue ?? 0
+        return (boundHost, boundPort, fresh)
+    }
+
+    private func baseURLRow(_ url: String, dim: Bool) -> NSView {
+        let l = dkLabel(url, font: DS.captionMono, color: dim ? DS.inkTertiary : DS.inkSecondary)
+        l.toolTip = url
+        l.alphaValue = dim ? 0.45 : 1.0
+        let copy = NSButton(title: "复制", target: self, action: #selector(copyURLTapped(_:)))
+        copy.bezelStyle = .rounded
+        copy.controlSize = .small
+        copy.font = DS.text(11)
+        copy.identifier = NSUserInterfaceItemIdentifier(url)
+        copy.alphaValue = dim ? 0.45 : 1.0
+        if dim { copy.toolTip = "绑定局域网后生效" }
+        return dkHStack([l, dkSpacer(), copy], spacing: 8)
+    }
+
+    /// G333（2026-12-24 用户令）：每条未吊销 Key 常显完整明文——
+    /// 行1 名字·权限 + [复制][吊销]；行2 `Key  <plaintext>`（等宽、35 字符不截断、可选中）；行3 模型范围/切换/最近使用。
+    /// `plaintext == nil`（旧版已用过的 Key，明文从未落盘）⇒ 行2 显示说明 + 「重签明文」按钮（二次确认 → reissuePlaintext）。
+    private func rebuildAccessKeyRows(_ keys: [KeyEntry]) {
+        for v in accessKeysList.arrangedSubviews {
+            accessKeysList.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        accessKeysEmpty.isHidden = !keys.isEmpty
+        accessKeysList.isHidden = keys.isEmpty
+        for k in keys {
+            let scopeText = k.scope == .admin ? "管理员" : "仅推理"
+
+            // 行 1：名字 · 权限 + 右侧 复制 / 吊销
+            let l1 = dkLabel("\(k.name) · \(scopeText)", font: DS.text(11), color: DS.ink)
+            l1.toolTip = "\(k.name) · \(scopeText)"
+            let copy = NSButton(title: "复制", target: self, action: #selector(accessCopyTapped(_:)))
+            copy.bezelStyle = .rounded
+            copy.controlSize = .small
+            copy.font = DS.text(11)
+            copy.identifier = NSUserInterfaceItemIdentifier(k.id)
+            if k.plaintext == nil {
+                copy.isEnabled = false
+                copy.toolTip = "旧版 Key 无明文可复制，先重签明文"
+            } else {
+                copy.toolTip = "复制「\(k.name)」的完整 Key"
+            }
+            let revoke = NSButton(title: "吊销", target: self, action: #selector(accessRevokeTapped(_:)))
+            revoke.bezelStyle = .rounded
+            revoke.controlSize = .small
+            revoke.font = DS.text(11)
+            revoke.identifier = NSUserInterfaceItemIdentifier(k.id)
+            let row1 = dkHStack([l1, dkSpacer(), copy, revoke], spacing: 8)
+
+            // 行 2：完整明文（等宽、可选中、不截断）；无明文 ⇒ 说明 + 重签明文
+            let row2: NSStackView
+            if let pt = k.plaintext {
+                let keyLabel = dkLabel("Key  \(pt)", font: DS.monospace(11), color: DS.ink)
+                keyLabel.isSelectable = true
+                keyLabel.usesSingleLineMode = true
+                keyLabel.lineBreakMode = .byClipping
+                keyLabel.maximumNumberOfLines = 1
+                keyLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+                keyLabel.setContentHuggingPriority(.required, for: .horizontal)
+                row2 = dkHStack([keyLabel, dkSpacer()], spacing: 8)
+            } else {
+                let warn = dkLabel("明文未保存（旧版仅存哈希）", font: DS.text(11), color: DS.inkSecondary)
+                let reissue = NSButton(title: "重签明文", target: self, action: #selector(accessReissueTapped(_:)))
+                reissue.bezelStyle = .rounded
+                reissue.controlSize = .small
+                reissue.font = DS.text(11)
+                reissue.identifier = NSUserInterfaceItemIdentifier(k.id)
+                reissue.toolTip = "生成新 Key（旧 Key 立即失效），明文写入存储并常显"
+                row2 = dkHStack([warn, dkSpacer(), reissue], spacing: 8)
+            }
+
+            // 行 3：模型范围 / 允许切换 / 最近使用
+            let modelsText = k.models.contains("*") ? "全部" : "白名单 \(k.models.count) 个"
+            let l3 = dkLabel("模型：\(modelsText) · 允许切换：\(k.allowSwap ? "是" : "否") · 最近使用 \(relativeTime(k.lastUsedAt))",
+                             font: DS.caption, color: DS.inkTertiary)
+            l3.toolTip = "模型：\(modelsText) · 允许切换：\(k.allowSwap ? "是" : "否") · 最近使用 \(relativeTime(k.lastUsedAt))"
+
+            let entry = dkVStack([row1, row2, l3], spacing: 3, align: .leading)
+            accessKeysList.addArrangedSubview(entry)
+            entry.widthAnchor.constraint(equalTo: accessKeysList.widthAnchor).isActive = true
+            row1.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+            row2.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+            l3.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+        }
+    }
+
+    /// 内网 IPv4（getifaddrs AF_INET；滤回环与链路本地）
+    private func lanIPv4s() -> [String] {
+        var ips: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return ips }
+        var ptr = first
+        while true {
+            if let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: ptr.pointee.ifa_name)
+                if name != "lo0" {
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(MemoryLayout<sockaddr_in>.size),
+                                   &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: hostBuf)
+                        if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") && !ips.contains(ip) {
+                            ips.append(ip)
+                        }
+                    }
+                }
+            }
+            guard let next = ptr.pointee.ifa_next else { break }
+            ptr = next
+        }
+        freeifaddrs(first)
+        return ips
+    }
+
+    private func relativeTime(_ iso: String?) -> String {
+        guard let s = iso, !s.isEmpty, let d = ISO8601DateFormatter().date(from: s) else { return "—" }
+        let dt = Int(Date().timeIntervalSince(d))
+        if dt < 60 { return "刚刚" }
+        if dt < 3600 { return "\(dt / 60) 分钟前" }
+        if dt < 86400 { return "\(dt / 3600) 小时前" }
+        return "\(dt / 86400) 天前"
+    }
+
+    // ---- 动作 ----
+
+    @objc private func accessHostChanged() {
+        let host = accessHostPopup.indexOfSelectedItem == 1 ? "0.0.0.0" : "127.0.0.1"
+        let (rc, out) = captureAdminAPI("{\"op\":\"provider.set\",\"provider\":{\"host\":\"\(host)\"}}")
+        if rc != 0 {
+            let msg = adminMessage(out) ?? (out.isEmpty ? "写回 registry 失败（rc=\(rc)）" : out)
+            let a = NSAlert()
+            a.messageText = "绑定方式写回失败"
+            a.informativeText = msg
+            a.addButton(withTitle: "好")
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+            updateAccessCard()   // 下拉回弹到当前配置值
+        } else {
+            // 不自动重启 hub：状态行立刻显示「配置为 …，当前仍绑 … —— 重启中枢后生效」
+            updateAccessCard()
+        }
+    }
+
+    @objc private func accessRestartTapped() {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = ["kickstart", "-k", "gui/\(getuid())/ai.local.dockolate-provider"]
+        do {
+            try task.run()
+            task.waitUntilExit()
+            if task.terminationStatus != 0 {
+                let a = NSAlert()
+                a.messageText = "重启中枢失败"
+                a.informativeText = "launchctl kickstart 退出码 \(task.terminationStatus)。手动执行：launchctl kickstart -k gui/$(id -u)/ai.local.dockolate-provider"
+                a.addButton(withTitle: "好")
+                NSApp.activate(ignoringOtherApps: true)
+                a.runModal()
+            }
+        } catch {
+            let a = NSAlert()
+            a.messageText = "重启中枢失败"
+            a.informativeText = error.localizedDescription
+            a.addButton(withTitle: "好")
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+        }
+        // 等 ~3 s 让 provider.json 落新值，再刷新状态行
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.updateAccessCard() }
+    }
+
+    @objc private func accessNewKeyTapped() {
+        guard let w = window else { return }
+        let port = ProviderCatalog.load().config.port
+        accessKeySheet.present(in: w, port: port) { [weak self] token in
+            // G333（2026-12-24 用户令）：不再弹「只显示一次」窗——明文写入存储，创建后直接常显在卡片列表里
+            guard let self = self, token != nil else { return }
+            self.accessKeyNote.stringValue = "已创建，Key 已显示在下方列表中。"
+            self.accessKeyNote.isHidden = false
+            self.accessKeysFingerprint = ""
+            self.updateAccessCard()
+        }
+    }
+
+    /// G333：复制某条 Key 的完整明文（按钮 identifier = key id；明文现读存储，不缓存）
+    @objc private func accessCopyTapped(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let pt = ProviderKeys.load().keys.first(where: { $0.id == id })?.plaintext else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(pt, forType: .string)
+        if let name = ProviderKeys.load().keys.first(where: { $0.id == id })?.name {
+            accessKeyNote.stringValue = "已复制「\(name)」的 Key。"
+            accessKeyNote.isHidden = false
+        }
+    }
+
+    /// G335：复制协议字符串（DSH「自定义提供方」API 协议同名选项）
+    @objc private func accessCopyProtocolTapped(_ sender: NSButton) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("openai-completions", forType: .string)
+        accessKeyNote.stringValue = "已复制协议「openai-completions」。"
+        accessKeyNote.isHidden = false
+    }
+
+    /// G335：复制模型 ID（按钮 identifier = `modelcopy:<id>`，与 Key 行的复制/吊销分开）
+    @objc private func accessCopyModelIDTapped(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue,
+              raw.hasPrefix("modelcopy:") else { return }
+        let id = String(raw.dropFirst("modelcopy:".count))
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(id, forType: .string)
+        accessModelNote.stringValue = "已复制模型 ID「\(id)」"
+        accessModelNote.isHidden = false
+    }
+
+    /// G333：旧版已用过的 Key 没有明文可恢复 ⇒ 显式重签（二次确认；旧 Key 立即失效）
+    @objc private func accessReissueTapped(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        let name = ProviderKeys.load().keys.first { $0.id == id }?.name ?? id
+        let a = NSAlert()
+        a.messageText = "重签明文"
+        a.informativeText = "旧版 Key 的明文没有保存，只能发一个新 Key 顶上同一个条目；「\(name)」的旧 Key 会立即失效，已连上的客户端要换成新 Key。确定重签？"
+        a.addButton(withTitle: "取消")
+        a.addButton(withTitle: "重签明文")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertSecondButtonReturn else { return }
+        if ProviderKeys.reissuePlaintext(id: id) != nil {
+            accessKeyNote.stringValue = "已重签，旧 Key 失效，新 Key 已显示在下方。"
+        } else {
+            accessKeyNote.stringValue = "重签失败：这个 Key 已不在清单里。"
+        }
+        accessKeyNote.isHidden = false
+        accessKeysFingerprint = ""
+        updateAccessCard()
+    }
+
+    @objc private func accessRevokeTapped(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        let name = ProviderKeys.load().keys.first { $0.id == id }?.name ?? id
+        let a = NSAlert()
+        a.messageText = "吊销 Key"
+        a.informativeText = "吊销后这个 Key 立即失效，已连上的客户端下次请求就会收到 401。确定吊销「\(name)」？"
+        a.addButton(withTitle: "取消")
+        a.addButton(withTitle: "吊销")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertSecondButtonReturn else { return }
+        switch ProviderKeys.revoke(idOrPrefix: id) {
+        case .revoked(let e):        accessKeyNote.stringValue = "已吊销「\(e.name)」。"
+        case .alreadyRevoked(let e): accessKeyNote.stringValue = "「\(e.name)」已是吊销态。"
+        case .notFound:              accessKeyNote.stringValue = "这个 Key 已不在清单里。"
+        case .ambiguous:             accessKeyNote.stringValue = "按前缀吊销有歧义，请用 CLI 按 id 操作。"
+        }
+        accessKeyNote.isHidden = false
+        accessKeysFingerprint = ""   // 强制重建
+        updateAccessCard()
+    }
+
+    @objc private func copyURLTapped(_ sender: NSButton) {
+        guard let url = sender.identifier?.rawValue else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(url, forType: .string)
+    }
+
+    // ============================================================
+    // MARK: 对外接入二级页（G333 · 2026-12-24 用户令）
+    // ============================================================
+
+    /// 顶栏「对外接入」按钮：打开二级页；已打开时再点返回。仪表盘态先退回详细态。
+    @objc private func accessEntryTapped() {
+        if accessOpen { closeAccessPage(); return }
+        accessReturnSegment = segment.selectedSegment   // G356：记住从哪页进来（返回时回去）
+        if compactDash {
+            compactDash = false
+            UserDefaults.standard.set(false, forKey: "dk.compactDash")
+            if detailContentHeight > 0 { restoreDetailHeight() }
+            ensureDetailContentHeightAtLeast(620)
+        }
+        if segment.selectedSegment != 1 {
+            segment.selectedSegment = 1
+            switchPage(1)   // accessOpen 由 switchPage 归 false；下面再置 true
+            if Date().timeIntervalSince(catalogAt) > 30 { triggerCatalog(force: true) }
+        }
+        accessOpen = true
+        applyDashVisibility()
+        updateAccessCard()
+    }
+
+    @objc private func accessBackTapped() { closeAccessPage() }
+
+    private func closeAccessPage() {
+        guard accessOpen else { return }
+        accessOpen = false
+        // G356（2026-12-27 用户令）：返回到进入前的页面（资源管理器 / AI中枢），不再一律回 AI中枢
+        if segment.selectedSegment != accessReturnSegment {
+            segment.selectedSegment = accessReturnSegment
+            switchPage(accessReturnSegment)   // 内含 applyDashVisibility + refresh
+            return
+        }
+        applyDashVisibility()
+    }
+
+    /// 二级页按详细态窗口高度算：内容高不足 620 时把窗口拉回 620（只动底边，标题栏位置不变）
+    private func ensureDetailContentHeightAtLeast(_ h: CGFloat) {
+        guard let w = window, let v = w.contentView else { return }
+        let cur = v.bounds.height
+        guard cur < h else { return }
+        var f = w.frame
+        let top = f.origin.y + f.height
+        let newH = f.height - cur + h
+        f.size.height = newH
+        f.origin.y = top - newH
+        w.setFrame(f, display: true)
+        v.layoutSubtreeIfNeeded()
+    }
+
+    /// 进程内调 AdminAPI 并截获 stdout JSON（失败时 alert 弹原文 message）
+    private func captureAdminAPI(_ payload: String) -> (Int32, String) {
+        let pipe = Pipe()
+        fflush(stdout)
+        let saved = dup(STDOUT_FILENO)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
+        let rc = AdminAPI.run(arguments: ["--api", payload])
+        fflush(stdout)
+        dup2(saved, STDOUT_FILENO)
+        close(saved)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return (rc, String(decoding: data, as: UTF8.self))
+    }
+
+    private func adminMessage(_ out: String) -> String? {
+        guard let d = out.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
+        return obj["message"] as? String
+    }
+
+    /// 紧凑仪表盘（G293 重做 · 2026-12-23 用户令①–⑤ · DESIGN §3.40）：两页各一张仪表盘卡。
+    /// 只留缩写 + 数字 + 表盘/条带，长说明全进 tooltip；数据在各自 update* 里同步更新。
+    /// G369（2026-12-27 用户令）：选中段高亮风格 —— 默认 popout；点内存色条任意处轮换 popout ↔ outer，持久化 dk.hlStyle
+    private func installDashHighlightCycle() {
+        let raw = UserDefaults.standard.string(forKey: "dk.hlStyle") ?? ""
+        dashMemArch.highlightStyle = DashMemArchView.HighlightStyle(rawValue: raw) ?? .popout
+        dashMemArch.onCycleStyle = { [weak self] in
+            guard let self = self else { return }
+            let next: DashMemArchView.HighlightStyle = self.dashMemArch.highlightStyle == .popout ? .outer : .popout
+            self.dashMemArch.highlightStyle = next
+            UserDefaults.standard.set(next.rawValue, forKey: "dk.hlStyle")
+        }
+    }
+
+    private func buildDashboards() {
+        // G359（2026-12-27 用户令）：收起态＝单一方形仪表盘（资源管理器 / AI中枢 共用）：
+        //   左列 [模型名+状态 ↑ / C 圆盘 / 运行时长+请求 ↓] · 中列 内存圆弧仪表（中央驻/余 + 瓶肚溢出）
+        //   · 右列 [显存+卸载 ↑ / G 圆盘 / prefill+decode ↓]；三列随卡片宽等比缩放；窗口内容区正方（高＝宽）。
+        dashCard = CardView(title: "仪表盘", centerTitle: true)
+        let dash = dashCard!
+        dash.headerRow.isHidden = true   // G361（2026-12-27 用户令）：收起态不显示「仪表盘」三字标题（只剩仪表本体）
+
+        // G367（2026-12-27 用户令）：驻留模型列表（逐行：变色圆点 + 简写名；选中行更大更深；无运行模型时灰字）
+        dashModelList = NSStackView()
+        dashModelList.orientation = .vertical
+        dashModelList.alignment = .centerX
+        dashModelList.spacing = 3
+        dashModelList.translatesAutoresizingMaskIntoConstraints = false
+        dashModelList.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        dashMemGBLabel = dkLabel("—", font: DS.mono(12, .semibold), color: DS.ink, align: .right)
+        dashStopButton = NSButton(title: "卸载", target: self, action: #selector(dashStopTapped))
+        dashStopButton.bezelStyle = .rounded
+        dashStopButton.controlSize = .small
+        dashStopButton.font = DS.text(10)
+        dashStopButton.contentTintColor = DS.ink(DS.red)
+        dashUptimeLabel = dkLabel("—", font: DS.mono(9.5, .regular), color: DS.inkSecondary)
+        dashReqLabel = dkLabel("", font: DS.mono(9.5, .regular), color: DS.inkSecondary)
+        dashPrefillLabel = dkLabel("", font: DS.mono(9.5, .regular), color: DS.inkSecondary, align: .right)
+        dashDecodeLabel = dkLabel("", font: DS.mono(9.5, .regular), color: DS.inkSecondary, align: .right)
+        dashConcLabel = dkLabel("", font: DS.mono(9.5, .regular), color: DS.inkSecondary, align: .right)
+
+        let tl = dashModelList!
+        let tr = dkVStack([dashMemGBLabel, dashStopButton], spacing: 4)
+        tr.alignment = .trailing
+        let bl = dkVStack([dashUptimeLabel, dashReqLabel], spacing: 3)
+        bl.alignment = .leading
+        let br = dkVStack([dashPrefillLabel, dashDecodeLabel, dashConcLabel], spacing: 3)
+        br.alignment = .trailing
+        // 侧列＝普通容器：角块贴上下沿，圆盘严格 centerY（与中央弧心齐平）
+        dashSideL = NSView()
+        dashSideL.translatesAutoresizingMaskIntoConstraints = false
+        dashSideL.addSubview(tl); dashSideL.addSubview(dashDialC); dashSideL.addSubview(bl)
+        dashSideR = NSView()
+        dashSideR.translatesAutoresizingMaskIntoConstraints = false
+        dashSideR.addSubview(tr); dashSideR.addSubview(dashDialG); dashSideR.addSubview(br)
+
+        dashGaugeRow = dkHStack([dashSideL, dashMemArch, dashSideR], spacing: 20, align: .centerY)
+        dashGaugeRow.distribution = .equalSpacing
+        cDialCY = dashDialC.centerYAnchor.constraint(equalTo: dashSideL.centerYAnchor)
+        cDialGY = dashDialG.centerYAnchor.constraint(equalTo: dashSideR.centerYAnchor)
+        cDialCW = dashDialC.widthAnchor.constraint(equalToConstant: 78)
+        cDialGW = dashDialG.widthAnchor.constraint(equalToConstant: 78)
+        cArchW = dashMemArch.widthAnchor.constraint(equalToConstant: 178)
+        // G370（2026-12-27 用户令）：三条宽度是「按当前窗宽算出的」常量 —— 降为 250 软约束（不再参与窗口最小宽推导）；
+        // 拖拽时由 windowWillResize 先按目标宽重算，windowDidResize 再补齐。
+        cDialCW.priority = NSLayoutConstraint.Priority(250)
+        cDialGW.priority = NSLayoutConstraint.Priority(250)
+        cArchW.priority = NSLayoutConstraint.Priority(250)
+        cDashBodyH = dashGaugeRow.heightAnchor.constraint(equalToConstant: 241)
+        NSLayoutConstraint.activate([
+            cDialCW, cDialGW, cArchW, cDashBodyH,
+            dashDialC.heightAnchor.constraint(equalTo: dashDialC.widthAnchor, multiplier: 100.0 / 96.0),
+            dashDialG.heightAnchor.constraint(equalTo: dashDialG.widthAnchor, multiplier: 100.0 / 96.0),
+            dashMemArch.heightAnchor.constraint(equalTo: dashMemArch.widthAnchor, multiplier: 150.0 / 140.0),
+            dashSideL.widthAnchor.constraint(equalTo: dashDialC.widthAnchor),
+            dashSideR.widthAnchor.constraint(equalTo: dashDialG.widthAnchor),
+            dashSideL.heightAnchor.constraint(equalTo: dashGaugeRow.heightAnchor),
+            dashSideR.heightAnchor.constraint(equalTo: dashGaugeRow.heightAnchor),
+            // 左列：块居中、贴上下沿；盘严格 centerY（＝中央弧心）
+            tl.centerXAnchor.constraint(equalTo: dashSideL.centerXAnchor),
+            dashModelList.widthAnchor.constraint(lessThanOrEqualTo: dashSideL.widthAnchor, constant: 16),
+            bl.centerXAnchor.constraint(equalTo: dashSideL.centerXAnchor),
+            // G364（2026-12-27 用户令）：角块离小盘固定 10pt（整组随小盘垂直居中）—— 上下空隙对称收紧
+            tl.bottomAnchor.constraint(equalTo: dashDialC.topAnchor, constant: -10),
+            bl.topAnchor.constraint(equalTo: dashDialC.bottomAnchor, constant: 10),
+            dashDialC.centerXAnchor.constraint(equalTo: dashSideL.centerXAnchor),
+            cDialCY,
+            bl.topAnchor.constraint(greaterThanOrEqualTo: dashDialC.bottomAnchor, constant: 2),
+            tl.bottomAnchor.constraint(lessThanOrEqualTo: dashDialC.topAnchor, constant: -2),
+            // 右列
+            tr.centerXAnchor.constraint(equalTo: dashSideR.centerXAnchor),
+            br.centerXAnchor.constraint(equalTo: dashSideR.centerXAnchor),
+            tr.bottomAnchor.constraint(equalTo: dashDialG.topAnchor, constant: -10),
+            br.topAnchor.constraint(equalTo: dashDialG.bottomAnchor, constant: 10),
+            dashDialG.centerXAnchor.constraint(equalTo: dashSideR.centerXAnchor),
+            cDialGY,
+            br.topAnchor.constraint(greaterThanOrEqualTo: dashDialG.bottomAnchor, constant: 2),
+            tr.bottomAnchor.constraint(lessThanOrEqualTo: dashDialG.topAnchor, constant: -2),
+        ])
+        dash.addRow(dashGaugeRow)
+        // 统计 labels 留空壳（updatePoolBar / 工作组刷新仍写它们，避免 nil）
+        dashRunLabel = dkLabel("", font: DS.captionMono, color: DS.inkSecondary)
+        dashGroupLabel = dkLabel("", font: DS.captionMono, color: DS.inkSecondary)
+        homeDashPage.addCard(dash)
+        // 旧进程摘要 label 仍被 updateProcesses 写入：留一个不挂进卡里的实例，避免 nil
+        dashProcSummaryLabel = dkLabel("", font: DS.captionMono, color: DS.inkSecondary)
+        installDashHighlightCycle()
+        updateDashResponsive(force: true)
+    }
+
+    // ============================================================
+    // MARK: 仪表盘响应式（G303 · 2026-12-23 用户令①）
+    // ============================================================
+
+    /// 卡片内容宽 = 窗口内容宽 − 2×pageInset − 2×cardInset（仪表盘卡与页面同宽）。
+    /// 离屏截图时 contentView 已从窗口摘下 ⇒ 用 widthOverride（captureW）代替。
+    private func dashContentWidth(override: CGFloat? = nil) -> CGFloat {
+        let winW = override ?? (window?.contentView?.bounds.width ?? rootView?.bounds.width ?? 0)
+        // G369（2026-12-27 用户令）：收起态无白底板/窄页边（左右仅 pageInsetCompact，无 cardInset）
+        if compactDash && !accessOpen { return max(0, winW - 2 * DS.pageInsetCompact) }
+        return max(0, winW - 2 * DS.pageInset - 2 * DS.cardInset)
+    }
+
+    /// 资源管理器仪表行三档（断点按卡片内容宽，DESIGN §3.40）：
+    /// <560 窄：名称全隐藏，仅三圆盘 + 余量表靠 .equalSpacing 平均铺满整行（无左侧空白）；
+    /// 560..<780 中：每盘右侧 2 行名称（CPU\n占用）；≥780 宽：单行名称（CPU 占用）。
+    /// 档位变了才动 isHidden/ stringValue/spacing——不重建卡、不重设约束。
+    private func updateDashResponsive(override: CGFloat? = nil, force: Bool = false) {
+        guard dashGaugeRow != nil else { return }
+        let w = dashContentWidth(override: override)
+        guard w >= 200 else { return }
+        if !force, abs(w - dashRespW) < 0.5 { return }
+        dashRespW = w
+        dashTier = w < 560 ? 0 : (w < 780 ? 1 : 2)
+        // G359（2026-12-27 用户令）：整套仪表以 348（420 窗的卡片内容宽）为基准等比缩放；
+        // 体高 = w − 107 使「窗口内容区 = 正方形」（顶栏/页边/卡头/箭头合计固定 179 pt）。
+        let m = dashInstrumentMetrics(cardWidth: w)
+        dashGaugeRow.spacing = m.spacing
+        cDialCW.constant = m.dialW
+        cDialGW.constant = m.dialW
+        cArchW.constant = m.archW
+        cDashBodyH.constant = m.bodyH
+        // G364（2026-12-27 用户令）：小盘改回垂直居中（与弧盘整体中心齐平）—— 去掉 +14k 后上下空隙从 32/9 变 21/21，紧且对称
+        cDialCY.constant = 0
+        cDialGY.constant = 0
+        // 四角运行时文字同比例缩放（stop 按钮字号封顶 13 保持控件观感）；模型列表行字号在 updateDashRuntime 里按同一 scale 重建
+        dashMemGBLabel?.font = DS.mono(12 * m.scale, .semibold)
+        dashStopButton?.font = DS.text(min(13, max(10, 10 * m.scale)))
+        dashUptimeLabel?.font = DS.mono(9.5 * m.scale, .regular)
+        dashReqLabel?.font = DS.mono(9.5 * m.scale, .regular)
+        dashPrefillLabel?.font = DS.mono(9.5 * m.scale, .regular)
+        dashDecodeLabel?.font = DS.mono(9.5 * m.scale, .regular)
+        dashConcLabel?.font = DS.mono(9.5 * m.scale, .regular)
+        updateDashRuntime()
+    }
+
+    // ============================================================
     // MARK: 页面切换
     // ============================================================
 
     @objc private func segmentChanged() { switchPage(segment.selectedSegment) }
 
+    @objc private func toggleDash(_ sender: NSButton) {
+        // G333：收起/展开仪表盘时关闭对外接入二级页（再按原逻辑切）
+        accessOpen = false
+        compactDash.toggle()
+        UserDefaults.standard.set(compactDash, forKey: "dk.compactDash")
+        if compactDash {
+            // G293 用户令②：进仪表盘前存下详细态内容高度，退出时恢复
+            detailContentHeight = window?.contentView?.bounds.height ?? 0
+            detailContentWidth = window?.contentView?.bounds.width ?? 0   // G360：宽度一并记
+        }
+        applyDashVisibility()
+        if compactDash {
+            // G362（2026-12-27 用户令）：从展开缩回 → 原地缩小（保持窗口左上位置），不再跳到屏幕角落
+            resizeCompactInPlace()
+            updateDashResponsive()
+            fitWindowToDashboard()
+        } else if detailContentHeight > 0 {
+            restoreDetailHeight()
+        }
+    }
+
+    /// 详细页 / 仪表盘页 / 对外接入二级页互斥显示：由 accessOpen + compactDash + 当前页签唯一决定（DESIGN §3.40 / §3.41）。
+    private func applyDashVisibility() {
+        let i = segment.selectedSegment
+        // G361（2026-12-27 用户令）：收起态隐藏顶部「资源管理器 / AI中枢」切换（仪表＝单一小卡；展开回来再切）
+        segment.isHidden = compactDash
+        // G369（2026-12-27 用户令）：收起态仪表卡去白底板/零内边距，仪表页窄页边（直接坐在窗口上）
+        dashCard?.setFlush(compactDash)
+        homeDashPage?.setDashboardCompact(compactDash)
+        // G362（2026-12-27 用户令）：收起态无窗口标题栏（红绿灯浮在内容左上）、抬头不显示 C/G/M 状态行；展开恢复标准标题栏
+        applyCompactChrome()
+        headerStatus.isHidden = compactDash
+        if compactDash {
+            NSLayoutConstraint.deactivate([cHeaderTopDetail, cHeaderLeadDetail])
+            NSLayoutConstraint.activate([cHeaderTopCompact, cHeaderLeadCompact])
+        } else {
+            NSLayoutConstraint.deactivate([cHeaderTopCompact, cHeaderLeadCompact])
+            NSLayoutConstraint.activate([cHeaderTopDetail, cHeaderLeadDetail])
+        }
+        // G293 用户令①：箭头按钮两态常显——详细态 ▴（点击收起）/ 仪表盘态 ▾（点击展开）
+        dashArrowButton.title = compactDash ? "▾" : "▴"
+        let tip = compactDash ? "展开详细卡片" : "收起下方区域为仪表盘"
+        dashArrowButton.toolTip = tip
+        dashArrowButton.setAccessibilityLabel(tip)
+        // G356：对外接入页的返回按钮写明返回到哪页（进入前记住的页）
+        let retName = accessReturnSegment == 0 ? "资源管理器" : "AI中枢"
+        accessBackButton?.title = "‹ " + retName
+        accessBackButton?.toolTip = "返回" + retName
+        // G333：二级页打开 ⇒ 只显 accessPage；其余页面全隐；高度按详细态 520（仪表盘 300 不变）
+        if accessOpen {
+            accessPage.isHidden = false
+            homeDashPage.isHidden = true
+            managerDashPage.isHidden = true
+            homePage.isHidden = true
+            managerPage.isHidden = true
+            runtimeCard.isHidden = false   // G359：对外接入页按详细态（运行时卡仍在）
+            applyArrowPlacement(dash: false)   // G355：对外接入页按详细态布局（▴ 在运行时卡下方）
+            lockWindowHeight(nil)   // G353：对外接入页按详细态（高度可调，下限 520）
+            updateDashResponsive()
+            return
+        }
+        accessPage.isHidden = true
+        // G356（2026-12-27 用户令）：两页仪表盘合一 —— 收起态不分页：资源管理器 / AI中枢 都显示同一张 homeDashPage
+        homeDashPage.isHidden = !compactDash
+        managerDashPage.isHidden = true
+        homePage.isHidden = compactDash || i != 0
+        managerPage.isHidden = compactDash || i != 1
+        // G359（2026-12-27 用户令）：收起态把「模型运行时」并进仪表盘（四角）——不再单挂顶部卡
+        runtimeCard.isHidden = compactDash
+        // G355（2026-12-27 用户令）：收起态 ▾ 移到仪表盘卡下方（窗口底边居中）；详细态 ▴ 回运行时卡下方
+        applyArrowPlacement(dash: compactDash)
+        // G357：尺寸常量随宽变了，拟合高度再算一次（收起态窗口高度贴内容）
+        updateDashResponsive()
+        // G353（2026-12-27 用户令）：仪表盘态高度拟合锁定（用户只能拖宽）；详细态解锁、下限 520
+        if compactDash {
+            fitWindowToDashboard()
+        } else {
+            lockWindowHeight(nil)
+        }
+    }
+
+    /// G293 用户令②：仪表盘态窗口内容高度 = 页顶偏移 + 当前仪表盘页拟合高 + 小底边距（≤12 pt）。
+    /// 只动底边：改 frame 时保持 maxY（标题栏位置）不变。
+    private func fittedDashboardHeight() -> CGFloat? {
+        guard let root = (window?.contentView ?? rootView) else { return nil }
+        // G369（2026-12-27 用户令）：收起态无白底板、页边窄、仪表贴近顶部按钮 —— 顶 8 + 抬头 + 2 + 弧高 + 底 6
+        if compactDash && !accessOpen {
+            let wc = max(0, root.bounds.width - 2 * DS.pageInsetCompact)
+            let m = dashInstrumentMetrics(cardWidth: wc)
+            let headerH = headerRowView.frame.height > 0 ? headerRowView.frame.height : 20
+            return 8 + headerH + 2 + m.bodyH + DS.pageInsetCompactBottom
+        }
+        guard window != nil else { return nil }
+        let pv: PageView = homeDashPage!   // G356：收起态只有一张共用仪表盘
+        guard !pv.isHidden else { return nil }
+        root.layoutSubtreeIfNeeded()
+        // 顶部链高度和（与 rootH 无关，避免「root 变高 → topGap 变大 → 窗口再长高」的 runaway）：
+        // root.top+14 → header → +12 → 运行时卡 → +4 → 箭头(20) → +4 → 页面顶。
+        // ⚠ 运行时卡高度用 fittingSize（内容本征高）：它的 frame.height 会随 rootH 浮动
+        // （实测 = rootH − 78，卡片底边贴着 root 底边），用 frame 会把 topGap 带进 runaway。
+        let runtimeH = runtimeCard.fittingSize.height > 0 ? runtimeCard.fittingSize.height : runtimeCard.frame.height
+        // G355：收起态 ▾ 已移到仪表盘卡下方（窗口底边）——topGap 到页面顶为止，不再含箭头
+        let topGap = 14 + headerRowView.frame.height + 12 + runtimeH + 4
+        let content = pv.fittedDocHeight() - DS.pageInset + 8 // 底部留 8 pt（≤12 达标）
+        if ProcessInfo.processInfo.environment["DOCKOLATE_DEBUG_LAYOUT"] == "1" {
+            print("fittedH: topGap=\(topGap) docH=\(pv.fittedDocHeight()) content=\(content) rootBounds=\(root.bounds) headerH=\(headerRowView.frame.height) runtimeH=\(runtimeH) fitting=\(runtimeCard.fittingSize.height)")
+        }
+        return topGap + content + 4 + 20 + 8   // G355：页底 → +4 → ▾(20) → 底边距 8
+    }
+
+    /// G353（2026-12-27 用户令）：仪表盘（收起）态窗口高度由元素拟合固定——`minSize=maxSize=(*, h)`，用户只能拖宽；
+    /// 传 `nil` 解锁（详细态 / 对外接入页：恢复 520 下限、高度可拖）。
+    private func lockWindowHeight(_ frameH: CGFloat?) {
+        guard let w = window else { return }
+        if let h = frameH {
+            w.minSize = NSSize(width: 420, height: h)
+            w.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: h)
+        } else {
+            w.minSize = NSSize(width: 420, height: 520)
+            w.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        }
+        if ProcessInfo.processInfo.environment["DOCKOLATE_DEBUG_LAYOUT"] == "1" {
+            print("lockWindowHeight: \(frameH.map { String(format: "%.1f", $0) } ?? "unlocked") min=\(w.minSize) max=\(w.maxSize)")
+        }
+    }
+
+    /// G355（2026-12-27 用户令）：收起态（仪表盘）▾ 在仪表盘卡片正下方、窗口底边居中（点它向下展开）；
+    /// 展开态（详细）▴ 仍贴运行时卡下方、页面在 ▴ 下方。
+    private func applyArrowPlacement(dash: Bool) {
+        guard cArrowTopRuntime != nil, cArrowBottomRoot != nil else { return }
+        if dash {
+            // G362（2026-12-27 用户令）：收起态 ▾ 从底部挪到顶部中央；页面从抬头下铺到窗口底（底部不再留 ▾ 条）
+            NSLayoutConstraint.deactivate([cArrowTopRuntime, cArrowBottomRoot, cPagesTopArrow, cPagesTopRuntime] + pageBottomsArrow)
+            NSLayoutConstraint.activate([cPagesTopHeader, cArrowTopRoot] + pageBottomsRoot)
+        } else {
+            NSLayoutConstraint.deactivate([cPagesTopHeader, cArrowTopRoot] + pageBottomsRoot)
+            NSLayoutConstraint.activate([cArrowTopRuntime, cPagesTopArrow] + pageBottomsArrow)
+        }
+    }
+
+    /// G365（2026-12-27）：窗口放置 / 夹边一律用主屏（origin 0,0 那块）的可见区 —— 多屏 / 虚拟屏环境下
+    /// `w.screen`（窗口当前所在屏）可能落在副屏，收起态小窗会被摆到副屏屏外（实测 CGWindow bounds 在 -1334,-2114）。
+    private func mainDisplayVisibleFrame() -> NSRect? {
+        if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) { return primary.visibleFrame }
+        return (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+    }
+
+    /// G362（2026-12-27 用户令）：收起态＝无标题栏小仪表 —— fullSizeContentView（红绿灯直接浮在内容左上），
+    /// 抬头自绘「Dockolate」在红绿灯右侧；展开恢复标准标题栏。
+    private func applyCompactChrome() {
+        guard let w = window else { return }
+        if compactDash {
+            w.styleMask.insert(.fullSizeContentView)
+            w.titleVisibility = .hidden
+            w.titlebarAppearsTransparent = true
+            w.isMovableByWindowBackground = true
+        } else {
+            w.styleMask.remove(.fullSizeContentView)
+            w.titleVisibility = .visible
+            w.titlebarAppearsTransparent = false
+            w.isMovableByWindowBackground = false
+        }
+    }
+
+    /// G362（2026-12-27 用户令）：展开 → 收起：原地缩到默认方形（保持左上角不动），不跳到屏幕角落。
+    private func resizeCompactInPlace() {
+        guard let w = window, let v = w.contentView else { return }
+        let side = max(420, dashCompactDefaultSide)
+        w.minSize = NSSize(width: 420, height: 200)
+        w.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        var f = w.frame
+        let top = f.origin.y + f.height
+        f.size.width = side
+        w.setFrame(f, display: true)
+        v.layoutSubtreeIfNeeded()
+        updateDashResponsive(force: true)
+        v.layoutSubtreeIfNeeded()
+        // G364：高度按内容拟合（不再方形）；保持左上角位置
+        let target = fittedDashboardHeight() ?? f.size.height
+        let frameH = max(200, target + max(0, f.size.height - v.bounds.height)).rounded()
+        var nf = w.frame
+        nf.size = NSSize(width: side, height: frameH)
+        nf.origin.y = top - frameH
+        if let vis = mainDisplayVisibleFrame() {
+            nf.origin.x = min(max(vis.minX, nf.origin.x), max(vis.minX, vis.maxX - nf.size.width))
+            nf.origin.y = min(max(vis.minY, nf.origin.y), max(vis.minY, vis.maxY - nf.size.height))
+        }
+        w.setFrame(nf, display: true)
+        v.layoutSubtreeIfNeeded()
+        lockWindowHeight(frameH)
+    }
+
+    /// G360（2026-12-27 用户令）：收起态启动 → 默认小方形（内容区侧边 440）、贴屏幕可见区右上角（留 16）。
+    private func placeCompactAtCorner() {
+        guard let w = window, let v = w.contentView else { return }
+        let side = max(420, dashCompactDefaultSide)
+        w.minSize = NSSize(width: 420, height: 200)     // 先解锁高度上下限，否则 setFrame 被上一轮锁钳住
+        w.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        var f = w.frame
+        f.size.width = side
+        w.setFrame(f, display: true)
+        v.layoutSubtreeIfNeeded()
+        updateDashResponsive(force: true)
+        v.layoutSubtreeIfNeeded()
+        // G364：宽 440、高按内容拟合（紧凑横条），贴屏幕右上角
+        let target = fittedDashboardHeight() ?? f.size.height
+        let frameH = max(200, target + max(0, f.size.height - v.bounds.height)).rounded()
+        var nf = w.frame
+        nf.size = NSSize(width: side, height: frameH)
+        if let vis = mainDisplayVisibleFrame() {
+            nf.origin = NSPoint(x: vis.maxX - side - 16, y: vis.maxY - frameH - 16)
+        }
+        w.setFrame(nf, display: true)
+        v.layoutSubtreeIfNeeded()
+        lockWindowHeight(frameH)
+    }
+
+    private func fitWindowToDashboard() {
+        guard let w = window, let v = w.contentView, compactDash,
+              let target = fittedDashboardHeight() else { return }
+        // G360（2026-12-27 用户令）：修「只能变大不能缩小」——只放开 maxSize 不够：minSize.height 还是上一轮的 h，
+        // 往小拖时 setFrame 被它钳住。改 frame 之前 min/max 全放开，改完再由 lockWindowHeight 按新值重新锁。
+        w.minSize = NSSize(width: 420, height: 200)
+        w.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        var f = w.frame
+        let top = f.origin.y + f.height
+        // G370（2026-12-27 用户令）：下限 300→200（440 窗拟合高 ≈267，300 会底部多出空白）；取整（锁高 min=max 带小数时 macOS 取整会超 maxSize）
+        var newH = max(200, target + (f.height - v.bounds.height)).rounded()   // frame 高 = 内容高 + 标题栏
+        // 屏幕可见区上限：超出时 macOS 会钳制，这里主动钳到同一高度，避免每轮 refresh 与系统打架
+        if let vis = mainDisplayVisibleFrame()?.height { newH = min(newH, vis) }
+        if abs(f.size.height - newH) > 0.5 {
+            f.size.height = newH
+            f.origin.y = top - newH
+            w.setFrame(f, display: true)
+            v.layoutSubtreeIfNeeded()
+        }
+        lockWindowHeight(newH)
+    }
+
+    /// 退出仪表盘：恢复进入前的详细态内容高度（同样保持标题栏不动）。
+    private func restoreDetailHeight() {
+        guard let w = window, let v = w.contentView else { return }
+        lockWindowHeight(nil)   // G353：先解锁高度（仪表盘态的 min=max 锁会钳住 setFrame）
+        var f = w.frame
+        let top = f.origin.y + f.height
+        let newH = max(520, detailContentHeight + (f.height - v.bounds.height))
+        f.size.height = newH
+        if detailContentWidth >= 420 { f.size.width = detailContentWidth }   // G360：宽度也还原进收起态前的值
+        f.origin.y = top - newH
+        if let vis = mainDisplayVisibleFrame() {
+            f.origin.x = min(max(vis.minX, f.origin.x), max(vis.minX, vis.maxX - f.size.width))
+            f.origin.y = max(vis.minY, min(f.origin.y, vis.maxY - f.size.height))
+        }
+        w.setFrame(f, display: true)
+        v.layoutSubtreeIfNeeded()
+    }
+
     private func switchPage(_ i: Int) {
-        homePage.isHidden = i != 0
-        managerPage.isHidden = i != 1
+        accessOpen = false   // G333：页签切换自动关闭对外接入二级页
+        applyDashVisibility()
         if i == 1 && Date().timeIntervalSince(catalogAt) > 30 { triggerCatalog(force: true) }
         refresh()
     }
@@ -1222,7 +2533,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                                   modelResidentGB: residentSum)
         }
 
-        // 中枢状态：常驻 daemon（DockolateHub，独立 bundle）正常时由它写；
+        // 中枢状态：常驻 daemon（同一个 app 包里的 --hub 进程）正常时由它写；
         // 这里只在状态过期（daemon 没跑/刚挂）时兜底补写，避免两个写者互相覆盖。
         if !selfCheckFrozen && hubStateIsStale() {
             hubSeq += 1
@@ -1236,16 +2547,27 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         triggerCatalog()
         hubRegistry = HubRegistry.load()
         updateRuntimeRows(s)
+        updateDashRuntime()
         // 蓄水池与清单无关：扫盘没完成时也要按预算先画出来（否则顶部面板空白）
         updatePoolBar()
         updateCatalogRows()
         updateWorkgroupRows()
+        updateAccessCard()
 
         headerStatus.stringValue = String(format: "C %.0f%%　G %@　M %.0f%%　｜　可用 %.1f GB（已留 %@ GB 余量）",
                                           s.cpu, s.gpu.map { String(format: "%.0f%%", $0) } ?? "—",
                                           s.memPct, budget.availableGB,
                                           String(format: "%.0f", config.reserveGB))
         updateProcesses()
+
+        // G293 用户令②：仪表盘态下底边随内容自适应——运行时行增删/展开、页签切换都会改变上方区域高度，
+        // 拟合差 >1.5 pt 才动一次窗口（离屏显式 --shot-height 时跳过，尊重用户给的高度）。
+        if compactDash && !shotHeightExplicit, let w = window, let v = w.contentView,
+           let target = fittedDashboardHeight(), abs(target - v.bounds.height) > 1.5 {
+            fitWindowToDashboard()
+        }
+        // G303：仪表盘态每轮采样顺手核一次名称档位（窗口宽变化时档位可能已变）
+        if compactDash { updateDashResponsive() }
     }
 
     private func updateHome(_ s: Sample) {
@@ -1291,38 +2613,42 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                                            rest, s.memCachedGB, s.memFreeGB)
         }
 
-        // 本机 AI 模型
-        let rows = Array(snapshot.rows.prefix(homeModelRows.count))
-        for (i, row) in homeModelRows.enumerated() {
-            if i < rows.count {
-                row.isHidden = false
-                let resident = rows[i].memGB
-                // 引擎自报的权重名映射成登记的策略名（如权重文件名 → 该模型的对外 id），
-                // 与 AI 管理页「模型运行时」同一口径（DESIGN §3.36 · 2026-12-18）。
-                let shown = displayModelName(rows[i].name, registry: hubRegistry)
-                row.update(name: shown + (rows[i].shared ? " *" : ""), state: rows[i].state, mem: resident)
-            } else if i == 0 {
-                row.isHidden = false
-                row.update(name: "未发现本地模型进程", state: .unregistered, mem: 0)
-                row.alphaValue = 0.6
-            } else {
-                row.isHidden = true
-            }
-        }
-        var footParts: [String] = []
-        if snapshot.rows.count > homeModelRows.count {
-            footParts.append("另有 \(snapshot.rows.count - homeModelRows.count) 个未显示（去 AI 管理页看全部）")
-        }
-        if !snapshot.unloaded.isEmpty { footParts.append("未加载 \(snapshot.unloaded.count) 个") }
-        if footParts.isEmpty { footParts.append("引擎探测每 4 秒一次；详细指标在 AI 管理页") }
-        homeModelFoot.stringValue = footParts.joined(separator: "　·　")
+        // 紧凑仪表盘（资源管理器 · G293）：与上面详细页同口径（DESIGN §3.40）——圆表盘喂数
+        dashDialC.update(pct: s.cpu, color: levelColor(s.cpu), detail: "全核增量比 · 1s")
+        dashDialG.update(pct: s.gpu, color: s.gpu.map(levelColor) ?? DS.inkTertiary,
+                          detail: s.gpu == nil ? "本次读不到" : "GPU 客户端时间增量")
+        dashDialM.update(pct: s.memPct, color: levelColor(s.memPct),
+                          detail: String(format: "%.1f / %.0f GB", s.memUsedGB, s.memTotalGB))
     }
 
     private func updateManagerHeader(_ s: Sample) {
         catalogCard.setSubtitle(String(format: "可用 %.1f GB / 共 %.0f GB", budget.availableGB, budget.totalGB))
     }
 
+    /// G293：仪表盘进程单行摘要——`C ▸ 名称 值 · G ▸ 名称 值 · M ▸ 名称 值`
+    /// （名称 ≤10 字符尾截断；完整内容进 tooltip；无数据 `—`，不编数）
+    private func setDashProcSummary(_ tops: [(name: String, value: String)]) {
+        let letters = ["C", "G", "M"]
+        var shortParts: [String] = []
+        var fullParts: [String] = []
+        for (i, t) in tops.enumerated() {
+            let name = t.name.count > 10 ? String(t.name.prefix(10)) + "…" : t.name
+            shortParts.append("\(letters[i]) ▸ \(name) \(Self.dashShortValue(t.value))")
+            fullParts.append("\(letters[i]) ▸ \(name) \(t.value)")
+        }
+        dashProcSummaryLabel.stringValue = shortParts.joined(separator: " · ")
+        dashProcSummaryLabel.toolTip = fullParts.joined(separator: " · ")
+    }
+
+    /// G301：仪表盘摘要单位缩写——`%.2f GB` 内存项 → `%.1fG`（例 `32.48 GB` → `32.5G`）；
+    /// `%` 项与 `—` 原样通过。tooltip 侧不经此函数，保留完整原文。
+    private static func dashShortValue(_ value: String) -> String {
+        guard value.hasSuffix(" GB"), let gb = Double(value.dropLast(3)) else { return value }
+        return String(format: "%.1fG", gb)
+    }
+
     private func updateProcesses() {
+        var tops: [(name: String, value: String)] = [("—", "—"), ("—", "—"), ("—", "—")]
         if selfCheckFrozen {
             let demo: [[(String, String)]] = [
                 [("WindowServer", "46.9%"), ("python3", "34.8%"), ("Some-Editor", "33.7%")],
@@ -1335,16 +2661,35 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                     if i < rows.count {
                         let color: NSColor? = section == 2 ? nil : levelColor(min(100, Double(rows[i].1.dropLast()) ?? 0))
                         procLines[section][i].update(name: rows[i].0, value: rows[i].1, color: color)
+                        if i == 0 { tops[section] = (rows[i].0, rows[i].1) }
                     } else {
                         procLines[section][i].update(name: "—", value: "", color: nil)
                     }
                 }
             }
+            setDashProcSummary(tops)
             return
         }
-        let cpu = procSampler.topCPU()
-        let gpu = procSampler.topGPU()
-        let mem = procSampler.topMemory()
+        // G373（2026-12-28 用户令）：进程采样（起 `ps` + 遍历 pid 的 libproc）挪到后台串行队列。
+        // 原来它在主线程同步跑，每 3 s 的 refresh 要卡 100~200 ms —— 收起态圆点动画「每隔几秒一顿」的根因。
+        guard !procSampleInFlight else { return }
+        procSampleInFlight = true
+        let sampler = procSampler
+        procSampleQueue.async { [weak self] in
+            let cpu = sampler.topCPU()
+            let gpu = sampler.topGPU()
+            let mem = sampler.topMemory()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.applyProcessStats(cpu: cpu, gpu: gpu, mem: mem)
+                self.procSampleInFlight = false
+            }
+        }
+    }
+
+    /// 后台采回来的进程榜写进界面（G373）
+    private func applyProcessStats(cpu: [ProcStat], gpu: [ProcStat], mem: [ProcStat]) {
+        var tops: [(name: String, value: String)] = [("—", "—"), ("—", "—"), ("—", "—")]
         for (section, stats) in [(0, cpu), (1, gpu), (2, mem)] {
             for i in 0..<3 {
                 guard i < procLines[section].count else { continue }
@@ -1358,11 +2703,13 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                     let color: NSColor? = section == 2 ? nil : levelColor(min(100, st.value))
                     procLines[section][i].update(name: st.name, value: text, color: color)
                     procLines[section][i].toolTip = "pid \(st.pid)"
+                    if i == 0 { tops[section] = (st.name, text) }
                 } else {
                     procLines[section][i].update(name: "—", value: "", color: nil)
                 }
             }
         }
+        setDashProcSummary(tops)
     }
 
     // ============================================================
@@ -1524,7 +2871,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         // 混排之后，矮块会把列填满，同样的可视高度能看到更多方块。
         // 模型的排序（用户选项：调用次数 / 名称 / 大小）
         func usageOf(_ e: CatalogEntry) -> Int {
-            if let n = usageCounts[e.id] { return n }
+            if let n = lifetimeStore.stats(for: e.id)?.requests, n > 0 { return n }
             let key = "\(e.port ?? 0)|\(e.runtimeName.isEmpty ? e.title : e.runtimeName)"
             return metricsByKey[key]?.requests ?? 0
         }
@@ -1726,15 +3073,16 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             let tree = e.pid.flatMap { MemoryAccounting.tree(rootPid: $0) }
             let resident = tree?.footprintGiB ?? e.memGB
             let mapped = tree?.mappedGiB ?? 0
+            // 2026-12-27 用户令：不同模型类型用不同颜色（类型视觉色压暗 22% 保白字可读）；loading / failed 警告色优先。
             let color: NSColor
             switch e.state {
-            case .running, .idle: color = DS.blue
             case .loading:        color = DS.amber
             case .failed:         color = DS.red
-            default:              color = DS.green
+            default:              color = PoolColors.model(e.category)
             }
             slots.append(.init(name: e.title, residentGiB: resident, mappedGiB: mapped,
-                               weightGiB: max(e.diskGB, resident + mapped), color: color))
+                               weightGiB: max(e.diskGB, resident + mapped), color: color,
+                               icon: ModelVisuals.symbol(e.category)))
         }
         poolBar.update(totalGiB: budget.totalGB,
                        usedGiB: budget.usedGB,
@@ -1745,6 +3093,266 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                        slots: slots)
         poolCard.setSubtitle(String(format: "物理 %.0f GB · 已用 %.1f · 预留 %.0f · %d 个漂在池里",
                                     budget.totalGB, budget.usedGB, config.reserveGB, slots.count))
+
+        // 紧凑仪表盘（AI中枢 · G293）：横向池条带 + 缩写读数（与上面同一组 slots / budget，DESIGN §3.40）
+        let residentSum = slots.reduce(0) { $0 + $1.residentGiB }
+        // G353（2026-12-27 用户令）：条带色段顺序 = 展开态竖版蓄水池「自下而上」的镜像，方向改为左→右：
+        // 预留 → 压缩 → 系统内核 → 应用与其他 → 模型 → 映射（可回收）→ 空闲 → 溢出。
+        let bandRes = PoolColors.bandSegments(totalGB: budget.totalGB, usedGB: budget.usedGB,
+                                              reserveGB: config.reserveGB,
+                                              wiredGB: latestSample.memWiredGB,
+                                              compressedGB: latestSample.memCompressedGB,
+                                              models: slots.map { (name: $0.name, resident: $0.residentGiB,
+                                                                   mapped: $0.mappedGiB, color: $0.color, icon: $0.icon) })
+        let over = bandRes.overflowGB
+        // G356（2026-12-27 用户令）：两页仪表盘合一 —— 内存圆弧仪表吃同一份 bandRes（分段值/色/图标/tip）
+        dashMemArch.update(segments: bandRes.segments,
+                           denominator: bandRes.denominator,
+                           residentGB: residentSum,
+                           availableGB: budget.availableGB,
+                           overGB: over,
+                           swapGB: MemoryPoolBar.swapUsedGiB(),
+                           totalGB: budget.totalGB,
+                           highlightKey: dashSelectedModelKey())
+        // 末行摘要：▶ 在跑 · 共 权重总数 · 起 可拉起；组 N（工作组数，名字进 tooltip）
+        let runningCount = entries.filter { [.running, .idle, .loading].contains($0.state) }.count
+        let launchable = entries.filter { !$0.hidden && $0.category != .part && $0.canLaunch }.count
+        dashRunLabel.stringValue = String(format: "▶ %d · 共 %d · 起 %d", runningCount, entries.count, launchable)
+        dashGroupLabel.stringValue = "组 \(workgroupRows.count)"
+        dashGroupLabel.toolTip = workgroupRows.isEmpty ? "没有工作组" : "\(workgroupRows.count) 个工作组"
+    }
+
+    /// G367（2026-12-27 用户令）：收起态仪表盘＝驻留模型列表 + 选中模型四角 + 对应内存色段高亮
+    /// · 左上：逐行「变色圆点 + 简写名」；被选中的更大/更深，未选中的更小；点一行切换选中。
+    /// · 右上（显存 + 卸载）/ 左下（运行时长 + 请求数）/ 右下（prefill + decode；LLM 且并发 >1 加「并发 N 路」）
+    ///   永远只显示当前选中的模型。
+    /// · 无驻留模型 ⇒ 灰字「无运行模型」+ 其余三块占位。
+    private func updateDashRuntime() {
+        guard dashModelList != nil else { return }
+        let wDash = dashContentWidth()
+        let gm = dashInstrumentMetrics(cardWidth: wDash >= 200 ? wDash : 348)
+        let residents = entries.filter { [.running, .idle, .loading, .failed].contains($0.state) && $0.port != nil }
+        // 选中：沿用上次（若仍在驻留集里）；否则优先 running，再否则第一个
+        var sel: CatalogEntry? = nil
+        if let sid = dashSelectedModelID { sel = residents.first(where: { $0.id == sid }) }
+        if sel == nil { sel = residents.first(where: { $0.state == .running }) ?? residents.first }
+        dashSelectedModelID = sel?.id
+
+        // ---- 左上：重建模型列表行 ----
+        for v in dashModelList.arrangedSubviews { dashModelList.removeArrangedSubview(v); v.removeFromSuperview() }
+        if residents.isEmpty {
+            let l = dkLabel("无运行模型", font: DS.text(9.5 * gm.scale, .medium), color: DS.inkSecondary)
+            l.toolTip = "内存里没有正在运行的本地模型"
+            dashModelList.addArrangedSubview(l)
+        } else {
+            let listed = Array(residents.prefix(3))
+            for e in listed {
+                let color: NSColor
+                switch e.state {
+                case .loading: color = DS.amber
+                case .failed:  color = DS.red
+                default:       color = PoolColors.model(e.category)
+                }
+                let selected = (e.id == sel?.id)
+                let title = runtimeRowTitle(entry: e, registry: hubRegistry)
+                let short = dashShortModelName(title)
+                let row = DashModelPickRow(name: short, dotColor: color, selected: selected,
+                                           font: DS.text((selected ? 11 : 8.5) * gm.scale, selected ? .semibold : .medium),
+                                           maxWidth: gm.dialW + 16, tooltip: title)
+                row.onPick = { [weak self] in
+                    guard let self = self else { return }
+                    self.dashSelectedModelID = e.id
+                    self.updateDashRuntime()
+                    self.updatePoolBar()
+                }
+                dashModelList.addArrangedSubview(row)
+            }
+            if residents.count > listed.count {
+                let more = dkLabel("＋\(residents.count - listed.count)", font: DS.text(8 * gm.scale, .medium), color: DS.inkTertiary)
+                more.toolTip = residents.dropFirst(3).map { $0.title }.joined(separator: " · ")
+                dashModelList.addArrangedSubview(more)
+            }
+        }
+
+        guard let e = sel else {
+            dashRuntimeID = nil
+            dashMemGBLabel.stringValue = "—"
+            dashMemGBLabel.toolTip = nil
+            dashStopButton.isHidden = true
+            dashUptimeLabel.stringValue = "—"
+            dashReqLabel.stringValue = ""
+            dashPrefillLabel.stringValue = "prefill —"
+            dashDecodeLabel.stringValue = "decode —"
+            dashConcLabel.stringValue = ""
+            dashConcLabel.toolTip = nil
+            dashUptimeLabel.toolTip = nil
+            dashReqLabel.toolTip = nil
+            dashPrefillLabel.toolTip = nil
+            dashDecodeLabel.toolTip = nil
+            dashMemArch.updateDot(nil)          // G372：无驻留模型 ⇒ 状态点消失
+            return
+        }
+
+        // ---- 其余三角：只显示当前选中模型 ----
+        dashRuntimeID = e.id
+        let title = runtimeRowTitle(entry: e, registry: hubRegistry)
+        let tree = e.pid.flatMap { MemoryAccounting.tree(rootPid: $0) }
+        let resident = tree?.footprintGiB ?? e.memGB
+        if resident > 0.01 {
+            // G374：3 位显示（12.00 GB → 12.0 GB）；数字首位标准尺寸、其余位与单位 60% 底部对齐
+            let rv = Readout.value3(resident)
+            dashMemGBLabel.attributedStringValue = Readout.attributed(
+                [.number(rv.num), .text(rv.suffix + " GB")],
+                size: 12 * gm.scale, weight: .semibold, color: DS.ink, align: .right)
+        } else {
+            dashMemGBLabel.stringValue = "—"
+        }
+        dashMemGBLabel.textColor = DS.ink
+        dashMemGBLabel.toolTip = "物理占用（不可回收）：匿名 dirty + wired + Metal/GPU，与活动监视器同口径"
+        let act = actions.state(for: e.id)
+        var stopping = false
+        if case .stopping? = act?.phase { stopping = true }
+        let busy = act?.phase.isBusy ?? false
+        dashStopButton.isHidden = false
+        dashStopButton.isEnabled = e.canStop && !busy
+        dashStopButton.title = stopping ? "停止中…" : "卸载"
+        dashStopButton.toolTip = e.canStop
+            ? "卸载 / 停止「\(title)」——与模型管理器里的卸载等价"
+            : (e.blockedReason ?? "这个运行中的模型没有可用的停止方式")
+        let metric = metricsByKey["\(e.port ?? 0)|\(e.runtimeName.isEmpty ? e.title : e.runtimeName)"]
+        if let up = metric?.uptime {
+            // G374：文字 60%＋数字首位大其余 60%（计数保持整数）
+            dashUptimeLabel.attributedStringValue = Readout.auto("运行 " + prettyUptime(up),
+                size: 9.5 * gm.scale, weight: .regular, color: DS.inkSecondary)
+        } else {
+            dashUptimeLabel.stringValue = "运行 —"
+        }
+        if let m = metric, m.requests > 0 {
+            let rc = Readout.count(m.requests)
+            dashReqLabel.attributedStringValue = Readout.attributed(
+                [.number(rc.num), .text(rc.suffix + " 次请求")],
+                size: 9.5 * gm.scale, weight: .regular, color: DS.inkSecondary)
+        } else {
+            dashReqLabel.stringValue = ""
+        }
+        if let m = metric {
+            // 窄列放不下单位 —— 行内只数字（单位在 tooltip 与展开态）；G374：数字按 3 位显示（2140 → 2.1K、118.3 → 118）
+            if let p = m.displayPrefillTokS {
+                let pv = Readout.value3(p)
+                dashPrefillLabel.attributedStringValue = Readout.attributed(
+                    [.text("prefill "), .number(pv.num), .text(pv.suffix)],
+                    size: 9.5 * gm.scale, weight: .regular, color: DS.inkSecondary, align: .right)
+            } else {
+                dashPrefillLabel.stringValue = "prefill —"
+            }
+            if let d = m.displayDecodeTokS {
+                let dv = Readout.value3(d)
+                dashDecodeLabel.attributedStringValue = Readout.attributed(
+                    [.text("decode "), .number(dv.num), .text(dv.suffix)],
+                    size: 9.5 * gm.scale, weight: .regular, color: DS.inkSecondary, align: .right)
+            } else {
+                dashDecodeLabel.stringValue = "decode —"
+            }
+            let tip = runtimeMetricTooltip(m)
+            dashPrefillLabel.toolTip = tip
+            dashDecodeLabel.toolTip = tip
+            dashUptimeLabel.toolTip = tip
+            dashReqLabel.toolTip = tip
+            // G367（2026-12-27 用户令）：LLM（对话/推理）且多路并发（>1）时右下显示并发数；其余情况不显示
+            if e.category == .chat, let c = m.concurrencyText {
+                dashConcLabel.attributedStringValue = Readout.auto(c,
+                    size: 9.5 * gm.scale, weight: .regular, color: DS.inkSecondary, align: .right)
+                dashConcLabel.toolTip = tip
+            } else {
+                dashConcLabel.stringValue = ""
+                dashConcLabel.toolTip = nil
+            }
+        } else {
+            dashPrefillLabel.stringValue = "prefill —"
+            dashDecodeLabel.stringValue = "decode —"
+            dashPrefillLabel.toolTip = nil
+            dashDecodeLabel.toolTip = nil
+            dashUptimeLabel.toolTip = nil
+            dashReqLabel.toolTip = nil
+            dashConcLabel.stringValue = ""
+            dashConcLabel.toolTip = nil
+        }
+        dashMemArch.updateDot(dashDotSpec(for: e, metric: metric))   // G372：选中模型 → 内缘状态点
+    }
+
+    /// G372（2026-12-28 用户令）：收起态仪表盘的运行状态点口径
+    /// · 状态取选中模型的 e.state；无驻留模型 ⇒ nil（圆点消失）
+    /// · 颜色：挂载待机/运行＝模型类别色（与左上列表圆点、内存色段同源）；加载中＝琥珀；故障＝红；待确认＝紫
+    /// · 运行转速：对话用 decode（无则 prefill）对数刻度 6s→1s/圈；生图/视频＝步/秒；测不到＝3s/圈
+    /// · 离屏验收 mock：DOCKOLATE_DOT_MOCK=idle|running|loading|failed|uncertain|none（+ DOCKOLATE_DOT_SPEED=0..1 控制拖尾/光晕）
+    private func dashDotSpec(for e: CatalogEntry, metric: RuntimeMetric?) -> DashDotSpec? {
+        if let mock = ProcessInfo.processInfo.environment["DOCKOLATE_DOT_MOCK"] {
+            if mock == "none" { return nil }
+            let kind = DashDotKind(rawValue: mock) ?? .idle
+            let frac = max(0.0, min(1.0, Double(ProcessInfo.processInfo.environment["DOCKOLATE_DOT_SPEED"] ?? "") ?? 0.5))
+            let revs = 1.0 / (6.0 - 5.0 * frac)
+            let color: NSColor
+            switch kind {
+            case .loading:   color = DS.amber
+            case .failed:    color = DS.red
+            case .uncertain: color = ModelState.uncertain.color
+            default:         color = PoolColors.model(e.category)
+            }
+            return DashDotSpec(kind: kind, color: color,
+                               revsPerSec: (kind == .running || kind == .loading) ? revs : 0)
+        }
+        switch e.state {
+        case .idle:
+            return DashDotSpec(kind: .idle, color: PoolColors.model(e.category))
+        case .loading:
+            return DashDotSpec(kind: .loading, color: DS.amber, revsPerSec: 0.25)
+        case .failed:
+            return DashDotSpec(kind: .failed, color: DS.red)
+        case .uncertain:
+            return DashDotSpec(kind: .uncertain, color: ModelState.uncertain.color)
+        case .running:
+            var revs = 1.0 / 3.0
+            if let m = metric {
+                if let md = m.media {
+                    if md.isBusy, let cs = md.currentStep, let el = md.currentElapsedS, el > 0.05 {
+                        revs = dashDotRevs(kind: .media, speed: Double(cs) / el)
+                    } else if let a = md.avgS, a > 0.05 {
+                        revs = dashDotRevs(kind: .media, speed: 1.0 / a)
+                    }
+                } else if let d = m.displayDecodeTokS, d > 0 {
+                    revs = dashDotRevs(kind: .chat, speed: d)
+                } else if let p = m.displayPrefillTokS, p > 0 {
+                    revs = dashDotRevs(kind: .prefill, speed: p)
+                }
+            }
+            return DashDotSpec(kind: .running, color: PoolColors.model(e.category), revsPerSec: revs)
+        default:
+            return nil
+        }
+    }
+
+    /// G367：列表用模型简写名 —— 去「（配置…）」后缀，再取前 2 段连字符词（Some-Model-35B-A3B-Uncensored-… ⇒ Some-Model-35B-A3B）
+    private func dashShortModelName(_ title: String) -> String {
+        let base = title.split(whereSeparator: { $0 == "（" || $0 == "(" }).first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? title
+        let parts = base.split(separator: "-")
+        if parts.count > 2 { return parts.prefix(2).joined(separator: "-") }
+        return base
+    }
+
+    /// G367：选中模型在内存弧段里的 key（`PoolColors.bandSegments` 的模型段 key = "model:" + e.title；无选中 ⇒ nil）
+    /// G368（2026-12-27 用户令）：只有 1 个模型驻留时不需要选中高亮 ⇒ 返回 nil
+    private func dashSelectedModelKey() -> String? {
+        let residents = entries.filter { [.running, .idle, .loading, .failed].contains($0.state) && $0.port != nil }
+        guard residents.count > 1,
+              let sid = dashSelectedModelID,
+              let e = entries.first(where: { $0.id == sid }) else { return nil }
+        return "model:" + e.title
+    }
+
+    @objc private func dashStopTapped() {
+        guard let id = dashRuntimeID, let e = entries.first(where: { $0.id == id }) else { return }
+        actions.stop(e)
+        refresh()
     }
 
     private func updateCatalogRows() {
@@ -1759,24 +3367,23 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                     ? .unavailable
                     : MemoryBudget.fit(estGB: e.estMemGB, budget: budget))
             let key = "\(e.port ?? 0)|\(e.runtimeName.isEmpty ? e.title : e.runtimeName)"
-            // 累计调用次数：引擎计数可能重启归零，用「增量」累加才不会丢历史
-            if let m = metricsByKey[key] {
-                let seen = lastSeenRequests[key] ?? 0
-                if m.requests > seen {
-                    usageCounts[e.id, default: 0] += (m.requests - seen)
-                    lastSeenRequests[key] = m.requests
-                    UserDefaults.standard.set(usageCounts, forKey: "dk.usageCounts")
-                } else if m.requests < seen {
-                    lastSeenRequests[key] = m.requests      // 引擎重启，基准归零
-                }
+            // 累计统计（DESIGN §3.37）：用引擎本次加载的累计读数**增量**推进，跨加载 / 跨重启持久化。
+            // 引擎计数重启归零 / 回绕由 LifetimeStats.advanced 识别（不会出现负增量）。
+            if !selfCheckFrozen, let m = metricsByKey[key] {
+                lifetimeStore.record(id: e.id, uptime: m.uptime, requests: m.requests,
+                                     tokensIn: m.tokensIn, tokensOut: m.tokensOut)
             }
+            let life = selfCheckFrozen ? demoLifetime[e.id] : lifetimeStore.stats(for: e.id)
             row.update(entry: e, fit: fit, action: actions.state(for: e.id),
                        policy: hubRegistry.entry(for: e.id, recipe: e.recipe?.id),
                        metric: metricsByKey[key],
-                       compact: isCompactTile(catalogTileHeights[e.id] ?? 216))
+                       compact: isCompactTile(catalogTileHeights[e.id] ?? 216),
+                       lifetime: life)
         }
+        if !selfCheckFrozen && persistLifetime { lifetimeStore.persist() }
         let launchable = entries.filter { $0.canLaunch }.count
         let unconfigured = entries.filter { !$0.canLaunch && $0.state == .unregistered }.count
+        // （G293：原 dashModelTile 的在跑/权重计数已移到 updatePoolBar 的 ▶/共/起 缩写行）
         catalogHeader.stringValue = String(
             format: "可用 %.1f GB（总 %.0f − 已用 %.0f − 余量 %.0f）　·　%d 个权重，%d 个可拉起%@　·　扫描 %.1fs　·　%@",
             budget.availableGB, budget.totalGB, budget.usedGB, config.reserveGB,
@@ -1853,6 +3460,14 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             workgroupRows[k] = nil
         }
         workgroupEmpty.isHidden = !groups.isEmpty
+        // 紧凑仪表盘（AI中枢）：工作组摘要——卡面 §3.40：只留「组 N」，名字进 tooltip
+        // （stringValue 由 updatePoolBar 设「组 N」；这里只补带名字的 tooltip）
+        if groups.isEmpty {
+            dashGroupLabel.toolTip = "没有工作组"
+        } else {
+            let names = groups.prefix(4).map { "\($0.name)（\($0.members.count)）" }.joined(separator: " · ")
+            dashGroupLabel.toolTip = "\(groups.count) 个工作组：" + names + (groups.count > 4 ? " …" : "")
+        }
     }
 
     @objc private func addGroupTapped() {
@@ -1901,7 +3516,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         metricsByKey = [
             "12345|Some-Chat-Model-27B": RuntimeMetric(uptime: 8123, prefillTokS: 1684, decodeTokS: 53.2,
                                                       windowPrefillTokS: 2016, windowDecodeTokS: 71.4,
-                                                      liveDecodeTokS: 118.3,
+                                                      liveDecodeTokS: 118.3, liveConcurrency: 3,
                                                       recentPrefillTokS: 2140, recentDecodeTokS: 132.6,
                                                       windowLabel: "近 5 分钟", windowRequests: 9,
                                                       requests: 42, tokensIn: 184_320, tokensOut: 92_114,
@@ -1909,6 +3524,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                                                       lastRequestAt: Date().addingTimeInterval(-42)),
             "12346|Some-Image-Model": RuntimeMetric(uptime: 2630, source: imageMedia.source, media: imageMedia),
             "12347|Some-Video-Model": RuntimeMetric(uptime: 3725, source: videoMedia.source, media: videoMedia),
+        ]
+        // 演示累计统计（§3.37 验收用；只注入 demoLifetime，不写 UserDefaults）
+        demoLifetime = [
+            "demo1": LifetimeStats(runningSeconds: 82_180, requests: 1_284, tokensIn: 184_320, tokensOut: 92_114),
+            "demo2": LifetimeStats(runningSeconds: 31_200, requests: 42, tokensIn: 1_204_000, tokensOut: 88_300),
         ]
         entries = [
             CatalogEntry(id: "demo1", title: "Some-Chat-Model-27B · 4bit", subtitle: "用户模型目录 · ~/models/Sample",
@@ -1939,6 +3559,40 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                          parts: ["Some-Image-Model（VAE）"]),
         ]
         groups = [Workgroup(id: "wg-demo", name: "27B + 生图", members: ["demo1", "demo3"])]
+        // 演示 Key（G287/G333 验收面）：1 条仅推理白名单 1 个模型 + 1 条管理员；假前缀 + 假明文（明确 DEMO，⛔ 不是真实 token、不写真实 provider-keys.json）
+        let demoISO = ISO8601DateFormatter()
+        let demoPT1 = "dk_DEMO_Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9"
+        let demoPT2 = "dk_DEMO_Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1"
+        demoKeys = [
+            KeyEntry(id: "k_demo_a1", name: "演示 · 艾秘书（推理白名单）", prefix: String(demoPT1.prefix(10)),
+                     hash: String(repeating: "0", count: 64),
+                     createdAt: demoISO.string(from: Date().addingTimeInterval(-86_400)),
+                     lastUsedAt: demoISO.string(from: Date().addingTimeInterval(-180)),
+                     revokedAt: nil, scope: .inference,
+                     models: ["Some-Chat-Model-27B"], allowSwap: false, plaintext: demoPT1),
+            KeyEntry(id: "k_demo_b2", name: "演示 · 运维（管理员）", prefix: String(demoPT2.prefix(10)),
+                     hash: String(repeating: "1", count: 64),
+                     createdAt: demoISO.string(from: Date().addingTimeInterval(-7_200)),
+                     lastUsedAt: nil, revokedAt: nil, scope: .admin,
+                     models: ["*"], allowSwap: true, plaintext: demoPT2),
+        ]
+        // 演示模型目录（G335 验收面）：假 id / 显示名 / 容量，⛔ 不出现真实模型名与真实容量
+        demoCatalog = ProviderCatalog(source: "demo")
+        demoCatalog.models = [
+            ProviderModel(id: "acme-chat-35b",
+                          displayName: "Acme Chat 35B · 4bit",
+                          lane: .main, contextWindow: 262144, maxTokens: 32768),
+            ProviderModel(id: "acme-chat-35b-oq8e-oMLX-Splash",
+                          displayName: "Acme Chat 35B · oQ8e 8bit · oMLX+Splash · 512K",
+                          lane: .main, contextWindow: 524288, maxTokens: 131072),
+            // 只有 title（无 display_name）⇒ displayLabel 取 title
+            ProviderModel(id: "acme-vision-7b",
+                          title: "Acme Vision 7B",
+                          lane: .main, contextWindow: 1048576, maxTokens: 65536),
+            ProviderModel(id: "acme-mini-3b",
+                          displayName: "Acme Mini 3B",
+                          lane: .main, contextWindow: 131072, maxTokens: 16384),
+        ]
         budget = MemoryBudget(totalGB: 64, usedGB: 35.8, reserveGB: 6)
         // 演示时把「生图 / 视频」两行展开：这两行的展开区是新口径（当前这轮 · 每轮耗时 · 来源）
         expandedRuntime.insert("demo3")
@@ -1947,6 +3601,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         updateRuntimeRows(Sample())
         updateCatalogRows()
         updateWorkgroupRows()
+        updateAccessCard()
         catalogHeader.stringValue = "可用 22.2 GB（总 64 − 已用 35.8 − 余量 6）　·　6 个权重，3 个可拉起　·　扫描 2.8s"
         catalogFoot.stringValue = "三色判据：≤ 可用×85% 绿（宽裕）｜ ≤ 可用 黄（勉强）｜ > 可用 红（放不下）；估算 = 权重 + 开销，跑过一次后改用实测峰值"
     }
@@ -2015,7 +3670,54 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    func selfCheckRenderPNG(to path: String, page: Int, tallHeight: CGFloat? = nil) -> Bool {
+    /// 对外接入卡单独离屏渲染（--shot-access）：整页截图会被屏幕高度钳制。
+    /// 卡摘出页面流后挂到**已显示**的主窗口上渲染（独立离屏窗不 orderFront 时按钮 bezel 不生成，实测只剩标签）。
+    func selfCheckRenderAccess(to path: String, width: CGFloat = 680) -> Bool {
+        guard let w = window, let cv = w.contentView else { return false }
+        let v = accessCard
+        cv.addSubview(v)
+        NSLayoutConstraint.activate([
+            v.topAnchor.constraint(equalTo: cv.topAnchor, constant: DS.pageInset),
+            v.leadingAnchor.constraint(equalTo: cv.leadingAnchor, constant: DS.pageInset),
+            v.widthAnchor.constraint(equalToConstant: width),
+        ])
+        cv.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        cv.layoutSubtreeIfNeeded()
+        let h = v.frame.height
+        guard h > 50 else { return false }
+        v.needsDisplay = true
+        v.displayIfNeeded()
+        guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return false }
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            DS.pageBG.setFill()
+            NSBezierPath(rect: v.bounds).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            v.cacheDisplay(in: v.bounds, to: rep)
+        } else {
+            NSGraphicsContext.restoreGraphicsState()
+            v.cacheDisplay(in: v.bounds, to: rep)
+        }
+        guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+        do { try png.write(to: URL(fileURLWithPath: path)); return true } catch { return false }
+    }
+
+    /// AI中枢页卡片顺序（文字证据：页面流被屏幕高度钳制时用来验页序）
+    func selfCheckPageOrder() -> [String] { managerPage.cardOrderTitles() }
+
+    /// 对外接入二级页卡片顺序（页头行不算卡，所以只列 accessCard 标题）
+    func selfCheckAccessPageOrder() -> [String] { accessPage.cardOrderTitles() }
+
+    /// 把对外接入卡从页面流摘下来，好按任意宽度单独离屏渲染（G333：卡在 accessPage 里）
+    func selfCheckDetachAccess() { accessPage.detachCard(accessCard) }
+
+    /// 验收用：打开对外接入二级页（与点击顶部「对外接入」同一条路径）
+    func selfCheckOpenAccessPage() { accessEntryTapped() }
+
+    func selfCheckRenderPNG(to path: String, page: Int, tallHeight: CGFloat? = nil,
+                            openAccess: Bool = false) -> Bool {
         guard let w = window, let v = w.contentView else { return false }
         if let h = tallHeight {
             var f = w.frame
@@ -2026,10 +3728,65 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         }
         segment.selectedSegment = page
         switchPage(page)
+        if openAccess {
+            selfCheckOpenAccessPage()
+            v.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            v.layoutSubtreeIfNeeded()
+        }
         v.layoutSubtreeIfNeeded()
         // 等一轮 runloop，让 stack view 把隐藏行收起来
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         v.layoutSubtreeIfNeeded()
+        // G293：把 contentView 从窗口摘下来直接设帧——绕过两道钳制：
+        //  ① 显示期布局会把窗口宽压到内容最小宽（实测 800→510）；
+        //  ② 窗口 frame 高被 macOS 钳到屏幕 visibleFrame（1400 pt 长图截不全）。
+        // 顺序关键：先把窗口内容尺寸设到 captureW（宽 900 在屏内不钳），再摘下来设帧，
+        // 否则 detached root 的帧仍会被窗口 content rect 同步回 510。
+        let captureW = shotWidthForce > 200 ? shotWidthForce : max(420, v.bounds.width)
+        w.setContentSize(NSSize(width: captureW, height: max(300, v.bounds.height)))
+        w.contentView = nil
+        // detached root 的 TAMIC 帧约束拦不住 layout 把宽压回内容最小宽（实测 900→510）——
+        // 加显式宽高约束（required）锁死渲染尺寸，拟合高度变化时更新 height 约束。
+        let vW = v.widthAnchor.constraint(equalToConstant: captureW)
+        let vH = v.heightAnchor.constraint(equalToConstant: max(300, v.bounds.height))
+        vW.isActive = true
+        vH.isActive = true
+        v.frame = NSRect(x: 0, y: 0, width: captureW, height: max(300, v.bounds.height))
+        v.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        v.layoutSubtreeIfNeeded()
+        // 高度：显式 --shot-height 优先；否则仪表盘态按内容拟合（captureW 宽度下量）
+        let captureH: CGFloat
+        if let h = tallHeight {
+            captureH = h                                   // 显式给了高度 ⇒ 尊重它
+        } else if compactDash && !shotHeightExplicit {
+            captureH = fittedDashboardHeight() ?? v.bounds.height
+        } else {
+            captureH = v.bounds.height
+        }
+        vH.constant = max(300, captureH)
+        v.frame = NSRect(x: 0, y: 0, width: captureW, height: max(300, captureH))
+        v.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        v.layoutSubtreeIfNeeded()
+        // 布局后顶部链帧才新鲜——再拟合一次（仪表盘态且未显式给高度时）
+        if compactDash && tallHeight == nil && !shotHeightExplicit,
+           let t = fittedDashboardHeight(), abs(t - v.bounds.height) > 1.5 {
+            vH.constant = max(300, t)
+            v.frame = NSRect(x: 0, y: 0, width: captureW, height: max(300, t))
+            v.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            v.layoutSubtreeIfNeeded()
+        }
+        // G303：仪表行名称档位按截图宽度定（contentView 已摘离窗口，读不到窗口宽 ⇒ 用 captureW）
+        updateDashResponsive(override: captureW, force: true)
+        v.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        v.layoutSubtreeIfNeeded()
+        if ProcessInfo.processInfo.environment["DOCKOLATE_DEBUG_LAYOUT"] == "1" {
+            print("capture: bounds=\(v.bounds) runtimeCard=\(runtimeCard.frame) arrow=\(dashArrowButton.frame) homePage=\(homePage.frame) accessPage=\(accessPage.frame) headerRow=\(headerRowView.frame) accessEntry=\(accessEntryButton.frame) accessOpen=\(accessOpen)")
+        }
         guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return false }
         NSGraphicsContext.saveGraphicsState()
         if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
@@ -2118,3 +3875,24 @@ enum ModelVisuals {
         "label": .labelColor, "secondary": .secondaryLabelColor,
     ]
 }
+
+// ============================================================
+// MARK: - G359 收起态方形仪表盘几何（纯函数）
+// ============================================================
+
+/// 收起态仪表盘几何（2026-12-27 用户令 · 基准 348 = 420 窗的卡片内容宽）：
+/// 缩放 s = w/348；行距 sp = round(7·s)（≥6）；两侧盘各 ≈23.5%（dialW），中央弧盘 ＝ 余宽；
+/// 体高 bodyH = w − 107 —— 与固定 179 pt 的窗框预算相加恰好使「窗口内容区 = 正方形」（高＝宽）。
+func dashInstrumentMetrics(cardWidth w: CGFloat) -> (scale: CGFloat, spacing: CGFloat, dialW: CGFloat, archW: CGFloat, bodyH: CGFloat) {
+    let s = max(0.8, w / 348.0)
+    let sp = max(6, (7 * s).rounded())
+    let dialW = max(52, ((w - 2 * sp) * 0.235).rounded(.down))
+    let archW = max(80, w - 2 * dialW - 2 * sp)
+    // G364（2026-12-27 用户令）：再紧凑 —— 体高 = 中央弧盘自身高（行高贴弧盘，不再留上下空地；
+    // 窗口高度由内容拟合，不再强制拉成正方形）
+    let bodyH = archW * 150.0 / 140.0
+    return (s, sp, dialW, archW, bodyH)
+}
+
+/// G360（2026-12-27 用户令）：收起态默认边长（窗口内容区方形边长，默认 440；仪表＝屏幕一角的小组件）
+let dashCompactDefaultSide: CGFloat = 440

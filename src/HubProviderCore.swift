@@ -78,6 +78,15 @@ struct ProviderModel {
 
     /// 客户端选单里该出现的模型：对外 + main 车道
     var selectable: Bool { exposed && lane == .main }
+
+    /// 显示名统一口径（/v1/models 顶层 name/display_name 与 GUI 模型目录共用，⛔ 别处再拼一份）：
+    /// `displayName ?? title ?? summary ?? id`，nil 与空串（含只有空白）都按无值回落。
+    var displayLabel: String {
+        for s in [displayName, title, summary] {
+            if let v = s, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return v }
+        }
+        return id
+    }
 }
 
 // MARK: - 配置与目录
@@ -91,6 +100,8 @@ struct ProviderConfig {
     var auxLazyStart: Bool = true
     /// `/v1/models` 的菜单口径：`selectable`（缺省，只给 main 车道选单子集）| `exposed`（旧全量，main+aux）
     var catalogScope: String = "selectable"
+    /// G286 入站鉴权：回环免 key（默认 true，现有本机客户端零改动兼容）；false = 回环也一律要有效 key。
+    var loopbackNoAuth: Bool = true
     /// DSH 生成块（1.9.7）：registry → cordis.patch.yml `providers.<key>.models`。
     /// `dshSyncFile` 未配置 = 功能关闭；entry/provider 缺省与 DSH 桌面 patch 层结构一致。
     var dshSyncFile: String? = nil
@@ -135,6 +146,9 @@ struct ProviderCatalog {
             if let v = (p["swap_drain_seconds"] as? NSNumber)?.doubleValue { cat.config.swapDrainSeconds = v }
             if let v = p["aux_lazy_start"] as? Bool { cat.config.auxLazyStart = v }
             if let v = p["catalog_scope"] as? String, !v.isEmpty { cat.config.catalogScope = v.lowercased() }
+            if let a = p["auth"] as? [String: Any], let v = a["loopback_no_auth"] as? Bool {
+                cat.config.loopbackNoAuth = v
+            }
             if let d = p["dsh_sync"] as? [String: Any] {
                 if let f = d["file"] as? String, !f.isEmpty { cat.config.dshSyncFile = f }
                 if let e = d["entry"] as? String, !e.isEmpty { cat.config.dshSyncEntry = e }
@@ -343,6 +357,8 @@ extension ProviderCatalog {
                 "id": m.id,
                 "object": "model",
                 "owned_by": "dockolate",
+                "name": m.displayLabel,
+                "display_name": m.displayLabel,
             ]
             if let c = m.contextWindow { entry["context_length"] = c }
             if let t = m.maxTokens { entry["max_tokens"] = t }

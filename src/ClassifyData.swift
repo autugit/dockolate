@@ -54,7 +54,7 @@ struct MatchSpec {
     var engine: [String] = []      // 引擎族名（不是引擎自称；先用 engineFamilies 归族）
     var role: ModelRole? = nil
     /// 排除角色：命中该角色时这条规则不成立。用途——部件规则必须写 `notRole: "main"`，
-    /// 否则像 `Qwen3.8-27B-…-MTP` 这种「主权重目录名里带 MTP」的模型会被误判成部件。
+    /// 否则像 `Acme-27B-…-MTP` 这种「主权重目录名里带 MTP」的模型会被误判成部件。
     var notRole: ModelRole? = nil
     var port: Int? = nil
     var isMatchAll: Bool = false   // 空条件 = 匹配一切（仅在显式声明时成立）

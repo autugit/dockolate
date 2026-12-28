@@ -13,7 +13,12 @@
 import Foundation
 
 enum SupportDir {
+    /// 自检注入点（G286）：设了它优先于环境变量与默认目录 —— SelfTest 的 ProviderKeys 段
+    /// 靠它把 registry / launchers / provider-keys / provider.json 全部隔离进临时目录。
+    static var override: String?
+
     static var dir: String {
+        if let o = override, !o.isEmpty { return o }
         if let o = ProcessInfo.processInfo.environment["DOCKOLATE_SUPPORT_DIR"], !o.isEmpty {
             return (o as NSString).expandingTildeInPath
         }

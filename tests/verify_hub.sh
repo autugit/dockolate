@@ -8,12 +8,10 @@
 #
 # usage: bash tests/verify_hub.sh [/path/to/Dockolate]
 
-# 默认测「实际部署的那一个」：中枢跑在 DockolateHub.app 里（独立 bundle id），
-# 不是 GUI 的 Dockolate.app。测 GUI bundle 的那个二进制等于没测到线上路径。
-HUB_BIN="$(cd "$(dirname "$0")/.." && pwd)/build/DockolateHub.app/Contents/MacOS/Dockolate"
-GUI_BIN="$(cd "$(dirname "$0")/.." && pwd)/build/Dockolate.app/Contents/MacOS/Dockolate"
-BIN="${1:-$HUB_BIN}"
-[[ -x "$BIN" ]] || BIN="$GUI_BIN"
+# 单 app（G371）：中枢与 GUI 就是同一个二进制（build/Dockolate.app），
+# 不再有独立 bundle 的 DockolateHub.app。
+BIN_DEFAULT="$(cd "$(dirname "$0")/.." && pwd)/build/Dockolate.app/Contents/MacOS/Dockolate"
+BIN="${1:-$BIN_DEFAULT}"
 STATE="$HOME/Library/Application Support/Dockolate/hub-state.json"
 ok=0
 fail=0

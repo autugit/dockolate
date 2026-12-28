@@ -123,15 +123,15 @@ Z 越高说明系统为了腾地方压得越狠、换出去的越多，内存越
 ## 安装
 
 ```bash
-./install.sh
+./build.sh && bash tools/install-system.command
 ```
 
-会编译、装到 `~/Applications/Dockolate.app`，并注册 LaunchAgent（登录自启 + 崩溃 4 秒内自拉起）。
+会编译并**增量原地更新** `/Applications/Dockolate.app`（同一个 app：GUI 与中枢都在这个包里），并写好三个 LaunchAgent（GUI / 中枢后台 / 供应商，登录自启 + 崩溃自拉起）。
 
 ## 卸载
 
 ```bash
-./uninstall.sh
+bash tools/uninstall-system.command
 ```
 
 ## 只编译不安装

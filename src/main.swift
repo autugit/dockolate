@@ -221,28 +221,46 @@ final class GPUSampler {
         return best
     }
 
+    // G373（2026-12-28 用户令）：ioreg 采样（2 次子进程 ~50 ms）挪到后台串行队列；
+    // next() 永远立即返回缓存值（原来每 2 s 在主线程同步起 ioreg，圆点动画每 2 s 顿一下）。
+    private let queue = DispatchQueue(label: "dk.gpu.sampler", qos: .utility)
+    private var inFlight = false
+    private var lastKickAt = Date.distantPast
+
     func next() -> Double? {
         let now = Date()
-        let dt = now.timeIntervalSince(prevAt)
-        guard dt >= interval else { return cached }
-        prevAt = now
-
-        // 优先用系统口径
-        if let util = readDeviceUtilization() {
-            cached = min(100, max(0, util))
-            prevTotal = readGPUClientTimes()?.total      // 顺带维护基准，供回退路径用
-            return cached
+        if !inFlight, now.timeIntervalSince(lastKickAt) >= interval {
+            inFlight = true
+            lastKickAt = now
+            queue.async { [weak self] in
+                guard let self = self else { return }
+                let v = self.sampleNow()
+                DispatchQueue.main.async {
+                    if let v = v { self.cached = v }
+                    self.inFlight = false
+                }
+            }
         }
+        return cached
+    }
 
+    /// 真正采样（只在后台队列跑）：优先系统口径，回退累计时间差分
+    private func sampleNow() -> Double? {
+        let now = Date()
+        let dt = now.timeIntervalSince(prevAt)
+        prevAt = now
+        if let util = readDeviceUtilization() {
+            prevTotal = readGPUClientTimes()?.total      // 顺带维护基准，供回退路径用
+            return min(100, max(0, util))
+        }
         // 回退：老办法（只有在读不到 Device Utilization 时才用，数值会偏高）
-        guard let cur = readGPUClientTimes()?.total else { return cached }
+        guard let cur = readGPUClientTimes()?.total else { return nil }
         let prev = prevTotal
         prevTotal = cur
-        guard let prev = prev, dt > 0.2 else { return cached }
+        guard let prev = prev, dt > 0.2 else { return nil }
         let delta = cur - prev
-        guard delta >= 0 else { return cached }
-        cached = min(100, Double(delta) / (dt * 1_000_000_000) * 100)
-        return cached
+        guard delta >= 0 else { return nil }
+        return min(100, Double(delta) / (dt * 1_000_000_000) * 100)
     }
 
     /// 建立基准（启动时用，避免首屏空白太久）
@@ -636,7 +654,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 启动后若一个可见窗口都没有，就直接把主窗口露出来。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self = self else { return }
-            if NSApp.windows.allSatisfy({ !$0.isVisible }) {
+            // G363（2026-12-27）：判据改成「主窗口自己不可见」——状态栏小窗等其它 NSWindow 可见时，
+            // 原判据 allSatisfy(!isVisible) 恒 false ⇒ 启动后不露主窗口（要点 Dock 图标才出来）。
+            if !self.mainWindow.isMainWindowVisible {
                 self.mainWindow.show(page: 0)
             }
         }
@@ -661,7 +681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openItem.target = self
         menu.addItem(openItem)
 
-        let aiItem = NSMenuItem(title: "打开 AI 管理", action: #selector(openAIManager(_:)), keyEquivalent: "2")
+        let aiItem = NSMenuItem(title: "打开 AI中枢", action: #selector(openAIManager(_:)), keyEquivalent: "2")
         aiItem.target = self
         menu.addItem(aiItem)
 
@@ -901,18 +921,14 @@ if CommandLine.arguments.contains("--procs") {
 // 与界面共用同一套 ModelCatalog / ModelActionRunner：这是「拉起 / 卸载」链路的无 GUI 验收面。
 // ---- 中枢后台（M0：只采样 + 落状态文件，不调度、不碰引擎）----
 // 设计见 projects/01_本机模型栈/docs/本地模型中枢_方案v2.md
+// 单 app（G371，2026-12-28）：中枢与 GUI 同一个 app 包（/Applications/Dockolate.app），
+// 只由 --hub 参数区分。⛔ 这里不能建 NSApplication.shared —— 那会让 LaunchServices 把
+// 同 bundle id 的后台进程记成一次「Dockolate」App 启动，点图标只会激活这个无窗口的进程，
+// 表现就是「点图标打不开」。HubDaemon 全链路只用 Foundation，不需要 AppKit。
+// 保留旧 hub bundle id 分支：已归档的旧 DockolateHub.app 被双击时仍进后台而不是弹 GUI。
 if CommandLine.arguments.contains("--hub")
     || (CommandLine.arguments.count <= 1
         && Bundle.main.bundleIdentifier == "io.github.autugit.dockolate.hub") {
-    // 2026-11-06：DockolateHub.app 被 LaunchServices 直接拉起（open -a / 双击 / 登录恢复）
-    // 时 argv 里没有 --hub —— 旧代码于是走「前台 GUI」分支，不但画出一个没用的窗口，还会
-    // 抢走 instance.lock，让真正的 Dockolate 打不开（实测：GUI 静默 exit(0)，看不出原因）。
-    // 判据用 bundle id 而不是路径：路径可以换，bundle id 是它的身份。
-    let backgroundApp = NSApplication.shared
-    // 关键：后台中枢必须声明为 .prohibited。
-    // 否则它会被当成「已经在跑的 Dockolate」，用户点图标时单实例逻辑只去 activate 它，
-    // 而它没有窗口 —— 表现就是「点图标打不开」。
-    backgroundApp.setActivationPolicy(.prohibited)
     var interval: TimeInterval = 5
     if let a = CommandLine.arguments.first(where: { $0.hasPrefix("--interval=") }),
        let v = Double(a.replacingOccurrences(of: "--interval=", with: "")) {
@@ -959,6 +975,10 @@ if CommandLine.arguments.contains("--provider-models") {
 }
 if CommandLine.arguments.contains("--provider-status") {
     exit(HubProviderCLI.printStatus())
+}
+// ---- G286：--keys list|create|revoke|rename（与 GUI 共用 ProviderKeys；两个二进制都认这个分派）----
+if CommandLine.arguments.contains("--keys") {
+    exit(ProviderKeysCLI.run(arguments: CommandLine.arguments))
 }
 if CommandLine.arguments.contains("--hub-status") {
     HubDaemon.printStatus()
@@ -1070,6 +1090,7 @@ if CommandLine.arguments.contains("--mgmt-list")
                      b.totalGB, b.wiredGB, b.compressedGB, residentSum, b.reserveGB,
                      b.availableGB, max(0, b.totalGB - b.usedGB - b.reserveGB)))
         let ms = MetricsStore()
+        let lifeAll = LifetimeStatsStore.loadAll()   // 只读：CLI 不写累计统计
         // 中文路径按「字节」补宽会把后面的列全部挤乱（实测 id 被截断、看着像模型不在列表里）。
         // 这里改成按显示宽度补齐：CJK / 全角字符算 2 列。
         func dispWidth(_ s: String) -> Int {
@@ -1114,8 +1135,17 @@ if CommandLine.arguments.contains("--mgmt-list")
                     // 请求 / 输入 / 输出显示自本次加载累计（与界面运行时行同一口径）。
                     let pf = m.displayPrefillTokS.map { String(format: "%.0f", $0) } ?? "—"
                     let dc = m.displayDecodeTokS.map { String(format: "%.1f", $0) } ?? "—"
+                    let conc = m.concurrencyText.map { " · " + $0 } ?? ""   // 并发 >1 才显示（DESIGN §3.38）
+                    // 2026-12-23 用户令（DESIGN §3.37）：管理器卡片上的模型累计统计（只读）
+                    let lf = lifeAll[e.id].map { s -> String in
+                        var b: [String] = []
+                        if s.runningSeconds >= 1 { b.append("累计运行 " + shortUptime(s.runningSeconds)) }
+                        if s.requests > 0 { b.append("访问 \(s.requests) 次") }
+                        if s.tokensIn > 0 || s.tokensOut > 0 { b.append("输入 \(s.tokensIn)/输出 \(s.tokensOut)") }
+                        return b.isEmpty ? "" : " · " + b.joined(separator: " · ")
+                    } ?? ""
                     // 服务类配方（ComfyUI）运行时行显示的是引擎自报的模型名（DESIGN §3.36）
-                    print("      ↳ \(titleTag)运行 \(up) · prefill \(pf) tok/s · decode \(dc) tok/s · \(m.requests) 请求 · 输入 \(m.tokensIn) / 输出 \(m.tokensOut) · \(m.source)")
+                    print("      ↳ \(titleTag)运行 \(up) · prefill \(pf) tok/s · decode \(dc) tok/s\(conc) · \(m.requests) 请求 · 输入 \(m.tokensIn) / 输出 \(m.tokensOut) · \(m.source)\(lf)")
                 }
             }
         }
@@ -1543,6 +1573,63 @@ if let a = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-inventory="
 // 这是唯一能「看到」界面的验收面：进程内 cacheDisplay，像素来自真实视图树。
 // --demo-models 注入一份覆盖各种状态的演示数据（四态模型 / 三色可行性 / 一个工作组），
 // 现场很难同时撞上这些状态，验收配色与文案时用它。
+
+// --shot-access=<path>：对外接入卡单独离屏渲染（整页截图被屏幕高度钳制时用这个看卡本体）。
+if let a = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-access=") }) {
+    _ = NSApplication.shared
+    let out = String(a.dropFirst("--shot-access=".count))
+    let ctl = MainWindowController()
+    ctl.persistLifetime = false
+    ctl.show(page: 1)
+    RunLoop.main.run(until: Date().addingTimeInterval(3.0))
+    if CommandLine.arguments.contains("--demo-models") {
+        ctl.selfCheckInjectDemo()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    }
+    print("pageOrder=" + ctl.selfCheckPageOrder().joined(separator: " → "))
+    ctl.selfCheckDetachAccess()
+    var accW: CGFloat = 680
+    if let wArg = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-width=") }),
+       let v = Double(wArg.replacingOccurrences(of: "--shot-width=", with: "")), v > 200 {
+        accW = CGFloat(v)
+    }
+    let okA = ctl.selfCheckRenderAccess(to: out, width: accW)
+    print(okA ? "access=\(out)" : "access=失败（卡片没建起来？）")
+    exit(okA ? 0 : 1)
+}
+
+// --shot-access-page=<path>：对外接入二级页整页离屏渲染（G333：顶部「对外接入」按钮 → 二级页）。
+// 支持 --demo-models（注入假 Key，⛔ 不留真实 key）、--shot-width=N、--shot-height=N。
+if let a = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-access-page=") }) {
+    _ = NSApplication.shared
+    let out = String(a.dropFirst("--shot-access-page=".count))
+    let ctl = MainWindowController()
+    ctl.persistLifetime = false
+    ctl.show(page: 1)
+    RunLoop.main.run(until: Date().addingTimeInterval(3.0))
+    if CommandLine.arguments.contains("--demo-models") {
+        ctl.selfCheckInjectDemo()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    }
+    if let wArg = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-width=") }),
+       let v = Double(wArg.replacingOccurrences(of: "--shot-width=", with: "")), v > 200 {
+        ctl.setShotWidth(CGFloat(v))
+    }
+    var tall: CGFloat? = nil
+    if let hArg = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-height=") }),
+       let h = Double(hArg.replacingOccurrences(of: "--shot-height=", with: "")), h > 200 {
+        tall = CGFloat(h)
+        ctl.shotHeightExplicit = true
+    }
+    ctl.selfCheckOpenAccessPage()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    let ok = ctl.selfCheckRenderPNG(to: out, page: 1, tallHeight: tall, openAccess: true)
+    print("pageOrder=" + ctl.selfCheckPageOrder().joined(separator: " → "))
+    print("accessPageOrder=" + ctl.selfCheckAccessPageOrder().joined(separator: " → "))
+    print(ok ? "accessPage=\(out)" : "accessPage=失败（二级页没渲染出来？）")
+    exit(ok ? 0 : 1)
+}
+
 if let a = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-panel=") || $0.hasPrefix("--shot-manager=") || $0.hasPrefix("--shot-pool=") }) {
     _ = NSApplication.shared
     let isPool = a.hasPrefix("--shot-pool=")
@@ -1587,6 +1674,7 @@ if let a = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-panel=") ||
         fixed = d
     }
     let ctl = MainWindowController()
+    ctl.persistLifetime = false   // 离屏验收进程不写累计统计（避免与 GUI 抢写 UserDefaults）
     ctl.sampleProvider = { fixed }
     ctl.show(page: isManager ? 1 : 0)
 
@@ -1614,9 +1702,13 @@ if let a = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-panel=") ||
     if let hArg = CommandLine.arguments.first(where: { $0.hasPrefix("--shot-height=") }),
        let h = Double(hArg.replacingOccurrences(of: "--shot-height=", with: "")), h > 200 {
         tall = CGFloat(h)
+        ctl.shotHeightExplicit = true   // G293：显式给了高度 ⇒ 仪表盘态不做自适应拟合
     }
     let ok = ctl.selfCheckRenderPNG(to: out, page: isManager ? 1 : 0, tallHeight: tall)
     print(ok ? "panel=\(out)" : "panel=失败（窗口没建起来？）")
+    if isManager && !isPool {
+        print("pageOrder=" + ctl.selfCheckPageOrder().joined(separator: " → "))
+    }
     if isPool {
         let poolPath = out
         if CommandLine.arguments.contains("--demo-pool") || CommandLine.arguments.contains("--demo-pool=overflow") {
