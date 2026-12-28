@@ -562,13 +562,18 @@ struct CatalogEntry {
 
 enum ModelCatalog {
     /// 把磁盘单元 + 运行时快照 + 配方合成管理器要的清单。
+    /// `registry` / `classify` 缺省从 registry.json 读盘（与识别层同口径：改数据即生效）；
+    /// 自检夹具可注入合成数据，不依赖真实 registry。
     static func build(units: [DiskUnit], runtime: ModelSnapshot, config: LauncherConfig,
-                      observed: ObservedMemory, roots: [String]) -> [CatalogEntry] {
+                      observed: ObservedMemory, roots: [String],
+                      registry: HubRegistry? = nil, classify: ClassifyData? = nil) -> [CatalogEntry] {
         let rootSet = Set(roots.map { ($0 as NSString).resolvingSymlinksInPath })
         var entries: [CatalogEntry] = []
         var usedUnitIdx = Set<Int>()
         // 识别规则：每次 build 都从 registry.json 读盘（改数据即生效，无需重编译）
-        let classifyData = ClassifyData.loadFromRegistry()
+        let classifyData = classify ?? ClassifyData.loadFromRegistry()
+        // G379：策略登记表（models[*].recipe）——服务配方类别继承要用；同样可注入
+        let policyRegistry = registry ?? HubRegistry.load()
 
         // ---- 1) 把磁盘单元按「主模型目录」归组：部件（vae / text_encoder / 草稿头）跟着主模型算一家
         struct Group { var main: DiskUnit?; var parts: [DiskUnit] }
@@ -734,6 +739,20 @@ enum ModelCatalog {
             else { observed.note(key: entries[i].id, memGB: row.memGB) }
         }
 
+        // ---- 5b) G379（2026-12-28 用户令）：服务配方类别继承被服务的策略 ----
+        // 服务类配方（ComfyUI 这类「一引擎多模型」的容器）本身不是模型；条目类别若一直是
+        // .service，色条图标/颜色/选中高亮全是「齿轮 + 服务灰」，用户报「Qwen-Image 没被识别成生图」。
+        // 继承规则见 serviceCategory：运行行自报名映射到的策略优先 > 绑定策略类别一致 > 保守 .service。
+        // 继承后 PoolColors.model(category) / ModelVisuals.symbol(category) 的调用点自动跟随，不用改它们。
+        for i in entries.indices where entries[i].recipe?.kind == "service" {
+            if let cat = serviceCategory(recipe: entries[i].recipe!,
+                                         runtimeName: entries[i].runtimeName,
+                                         registry: policyRegistry, data: classifyData),
+               cat != .service, cat != .part {
+                entries[i].category = cat
+            }
+        }
+
         // ---- 6) 运行时里有、盘上/配方里都没有的（自定义端口、应用内模型）也列出来，否则没法卸
         for row in runtime.rows {
             let already = entries.contains { $0.runtimeName == row.name && $0.port == row.port }
@@ -889,6 +908,38 @@ enum ModelCatalog {
         let tail = ((e.diskPath ?? "") as NSString).lastPathComponent
         let hay = normName(e.title + " " + tail)
         return r.modelPatterns.contains { !$0.isEmpty && hay.contains(normName($0)) }
+    }
+
+    /// G379（2026-12-28 用户令）：服务配方条目继承「被服务策略」的类别；nil＝保持 .service（保守）。
+    /// 规则（全走 registry 数据 + ClassifyData，⛔ 不写死 ComfyUI / Qwen-Image 这类名字）：
+    /// ① 运行行自报的 `runtimeName` 非空 ⇒ 用 `displayModelName` 映射到该配方绑定的策略 id
+    ///    （命中判定＝映射结果真在登记表里），再用 `ModelClassifier`（带 overrides）分类；
+    /// ② 拿不到 runtimeName（或映射不中）⇒ 该配方绑定的全部策略（models[*].recipe == 配方 id）
+    ///    分类后**类别一致**才用这个类别；
+    /// ③ 没绑定 / 不一致 / 结果是结构性类别（service / part）⇒ nil。
+    static func serviceCategory(recipe r: LaunchRecipe, runtimeName: String?,
+                                registry: HubRegistry, data: ClassifyData) -> ModelCategory? {
+        func structural(_ c: ModelCategory?) -> Bool { c == nil || c == .service || c == .part }
+        func classifyPolicy(_ id: String) -> ModelCategory {
+            ModelClassifier.classify(name: id, path: "", role: .main, categoryHint: nil, data: data)
+        }
+        if let rn = runtimeName?.trimmingCharacters(in: .whitespaces), !rn.isEmpty {
+            let pol = displayModelName(rn, recipeID: r.id, registry: registry)
+            if registry.entries[pol] != nil {
+                let c = classifyPolicy(pol)
+                if !structural(c) { return c }
+            }
+        }
+        let bound = registry.entries.values.filter { $0.recipe == r.id }
+        guard !bound.isEmpty else { return nil }
+        var cat: ModelCategory? = nil
+        for pol in bound {
+            let c = classifyPolicy(pol.id)
+            if structural(c) { return nil }
+            if let have = cat, have != c { return nil }
+            cat = c
+        }
+        return cat
     }
 
     private static func norm(_ s: String) -> String {

@@ -2142,7 +2142,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             cDialCW, cDialGW, cArchW, cDashBodyH,
             dashDialC.heightAnchor.constraint(equalTo: dashDialC.widthAnchor, multiplier: 100.0 / 96.0),
             dashDialG.heightAnchor.constraint(equalTo: dashDialG.widthAnchor, multiplier: 100.0 / 96.0),
-            dashMemArch.heightAnchor.constraint(equalTo: dashMemArch.widthAnchor, multiplier: 150.0 / 140.0),
+            dashMemArch.heightAnchor.constraint(equalTo: dashMemArch.widthAnchor,
+                multiplier: DashMemArchView.baseSize.height / DashMemArchView.baseSize.width),   // G379：比值与 baseSize 同源
             dashSideL.widthAnchor.constraint(equalTo: dashDialC.widthAnchor),
             dashSideR.widthAnchor.constraint(equalTo: dashDialG.widthAnchor),
             dashSideL.heightAnchor.constraint(equalTo: dashGaugeRow.heightAnchor),
@@ -2782,7 +2783,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private func rebuildEntries() {
         guard !diskUnits.isEmpty else { return }
         entries = ModelCatalog.build(units: diskUnits, runtime: snapshot, config: config,
-                                     observed: observed, roots: scanRoots)
+                                     observed: observed, roots: scanRoots,
+                                     registry: hubRegistry)   // G379：服务配方类别继承用当前登记表
         rebuildCatalogRows()
     }
 
@@ -3134,7 +3136,12 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         let residents = entries.filter { [.running, .idle, .loading, .failed].contains($0.state) && $0.port != nil }
         // 选中：沿用上次（若仍在驻留集里）；否则优先 running，再否则第一个
         var sel: CatalogEntry? = nil
-        if let sid = dashSelectedModelID { sel = residents.first(where: { $0.id == sid }) }
+        // G379 截图 mock：DOCKOLATE_DASH_PICK=<条目 id / 标题或运行名子串> 指定选中哪个驻留模型
+        // （离屏验收收起态右下角的生图/视频读数用；env 不在时行为与旧版完全一致）
+        if let pick = ProcessInfo.processInfo.environment["DOCKOLATE_DASH_PICK"], !pick.isEmpty {
+            sel = residents.first(where: { $0.id == pick || $0.title.contains(pick) || $0.runtimeName.contains(pick) })
+        }
+        if sel == nil, let sid = dashSelectedModelID { sel = residents.first(where: { $0.id == sid }) }
         if sel == nil { sel = residents.first(where: { $0.state == .running }) ?? residents.first }
         dashSelectedModelID = sel?.id
 
@@ -3236,6 +3243,43 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             dashReqLabel.stringValue = ""
         }
         if let m = metric {
+            if let md = m.media {
+                // G379（2026-12-28 用户令）：生图 / 视频 ⇒ 右下角改媒体读数（替代 prefill/decode；
+                // 并发位显示当前这轮进度）。与 mediaSummaryLine / mediaDetailLines 同源：
+                // 不新造数、单位取 md.kind.unit（张/段），⛔ 不写死「张」字面量。三行都按 G374 范式渲染。
+                let u = md.kind.unit
+                let n = md.products ?? md.rounds
+                if n > 0 {
+                    let nc = Readout.count(n)
+                    dashPrefillLabel.attributedStringValue = Readout.attributed(
+                        [.text("已出 "), .number(nc.num), .text(nc.suffix + u)],
+                        size: 9.5 * gm.scale, weight: .regular, color: DS.inkSecondary, align: .right)
+                } else {
+                    dashPrefillLabel.stringValue = "已出 —"
+                }
+                if let a = md.avgS {
+                    dashDecodeLabel.attributedStringValue = Readout.auto("均 " + mediaRoundSeconds(a),
+                        size: 9.5 * gm.scale, weight: .regular, color: DS.inkSecondary, align: .right)
+                } else {
+                    dashDecodeLabel.stringValue = "平均 —"
+                }
+                let mTip = (mediaSummaryLine(md) + mediaDetailLines(md)).joined(separator: "\n")
+                dashPrefillLabel.toolTip = mTip
+                dashDecodeLabel.toolTip = mTip
+                dashUptimeLabel.toolTip = mTip
+                dashReqLabel.toolTip = mTip
+                if let el = md.currentElapsedS {
+                    let kth = md.currentIndex ?? md.rounds + 1
+                    var prog = "第 \(kth) \(u) " + mediaSeconds(el)
+                    if let d = md.currentStep, let t = md.currentStepTotal, t > 0 { prog += " · \(d)/\(t) 步" }
+                    dashConcLabel.attributedStringValue = Readout.auto(prog,
+                        size: 9.5 * gm.scale, weight: .regular, color: DS.inkSecondary, align: .right)
+                    dashConcLabel.toolTip = mTip
+                } else {
+                    dashConcLabel.stringValue = ""
+                    dashConcLabel.toolTip = nil
+                }
+            } else {
             // 窄列放不下单位 —— 行内只数字（单位在 tooltip 与展开态）；G374：数字按 3 位显示（2140 → 2.1K、118.3 → 118）
             if let p = m.displayPrefillTokS {
                 let pv = Readout.value3(p)
@@ -3267,6 +3311,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 dashConcLabel.stringValue = ""
                 dashConcLabel.toolTip = nil
             }
+            }   // G379：非媒体（文本模型）分支结束
         } else {
             dashPrefillLabel.stringValue = "prefill —"
             dashDecodeLabel.stringValue = "decode —"
@@ -3889,8 +3934,9 @@ func dashInstrumentMetrics(cardWidth w: CGFloat) -> (scale: CGFloat, spacing: CG
     let dialW = max(52, ((w - 2 * sp) * 0.235).rounded(.down))
     let archW = max(80, w - 2 * dialW - 2 * sp)
     // G364（2026-12-27 用户令）：再紧凑 —— 体高 = 中央弧盘自身高（行高贴弧盘，不再留上下空地；
-    // 窗口高度由内容拟合，不再强制拉成正方形）
-    let bodyH = archW * 150.0 / 140.0
+    // 窗口高度由内容拟合，不再强制拉成正方形）。G379：比值改与 DashMemArchView.baseSize 同源
+    // （162/140，顶部留 popout 余量后弧盘变高，体高与窗口拟合高自动跟上）。
+    let bodyH = archW * DashMemArchView.baseSize.height / DashMemArchView.baseSize.width
     return (s, sp, dialW, archW, bodyH)
 }
 

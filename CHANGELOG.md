@@ -6,6 +6,28 @@ All notable changes to Dockolate are documented here. Format follows
 
 ## [Unreleased]
 
+## [1.9.53] — 2026-12-28
+
+### Fixed
+
+- **名字模式匹配对分隔符不敏感**（G380）：识别层 `MatchSpec` 的 name 栏比较时把 `-` / `_` / 空格视为等价（模式与文本两边都去掉分隔符再比；path / engine 栏语义不变）。此前 registry `modelOverrides` 用下划线写（`*h3_image*` / `*minimax_h3*`）命不中连字符名字（`MiniMax-H3-Image`）⇒ override 失效、落到内置 video 规则；ComfyUI 服务配方绑定的两个策略类别因此不一致（image vs video），G379 的 `serviceCategory` 兜底返回 nil ⇒ 条目停在「服务」（齿轮灰）。修后两个绑定策略都是 image ⇒ 服务配方类别继承「生图」。归一化匹配是原语义的超集，既有规则只会更宽不会更严（G380，DESIGN §3.70）。
+
+### Added
+
+- 自检断言 +5（下划线模式命中连字符名 ×2、分隔符等价不等于全匹配、path 栏语义不变、classify 走 overrides → image）。
+
+## [1.9.52] — 2026-12-28
+
+### Fixed
+
+- 收起态内存弧顶部：选中段 popout 高亮（向外鼓出）不再被窗口顶部裁掉——弧盘基准高 150k → **162k**，圆心偏移同步收成常量 `centerYOffsetBase = 8k`（圆心距底边 89k 与旧版相同，绝对位置不动；新增 12k 全给顶部，popout 外缘 65k 留 ≥1k 余量）。高宽比约束与 `dashInstrumentMetrics.bodyH` 改与 `baseSize` 同源（G379，DESIGN §3.69）。
+- 服务配方条目继承被服务策略的类别：ComfyUI 这类服务配方在 registry 绑定生图/视频策略时，条目类别不再停在「服务」（齿轮图标 + 服务灰），改取被服务模型的类别（生图 → photo 图标 + 生图紫等）。优先取运行行自报名映射到的策略，否则绑定策略类别一致才继承；不一致 / 没绑定保持保守（G379，DESIGN §3.69）。
+
+### Added
+
+- 收起态右下角对生图 / 视频模型改显媒体读数（替代 prefill/decode）：`已出 N 张` / `均 X 秒` / 当前这轮进度（`第 k 张 X 秒 · 步 d/t`，空闲不显示）；单位取媒体类型（张/段）、与媒体摘要同源不新造数、G374 范式渲染，tooltip 为媒体摘要全文（G379，DESIGN §3.69）。
+- 自检断言 +8（popout 余量 / 圆心不动 2 条；服务配方类别继承 6 条，全用自检夹具）；截图 mock `DOCKOLATE_DASH_PICK` 可指定收起态选中模型（离屏验收生图读数用）。
+
 ## [1.9.51] — 2026-12-28
 
 ### Changed

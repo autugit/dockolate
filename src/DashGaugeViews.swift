@@ -532,7 +532,16 @@ struct DashDotSpec {
 }
 
 final class DashMemArchView: NSView {
-    static let baseSize = CGSize(width: 140, height: 150)
+    // G379（2026-12-28 用户令）：基准高 150→162 —— 给选中段 popout 高亮留顶部余量。
+    // 推导（单位 k）：popout 外缘 = 环心半径 50 + 外鼓 3.5 + 加宽线宽一半 (16+7)/2 = 65k；
+    // 旧基准 150k、圆心偏移 +14k ⇒ 顶部富余 = 75 − 14 − 65 = −4k（静态缓存图＝bounds ⇒ 被切平）。
+    static let baseSize = CGSize(width: 140, height: 162)
+    /// G379：圆心相对视图中心的 Y 偏移。取 8 ⇒ 圆心距视图底边 81+8 = 89k ＝ 旧 75+14 ⇒
+    /// **圆心绝对位置不动**（与两侧小盘不漂），新增的 12k 全部给顶部；顶部富余 = 81 − 8 − 65 = 8k ≥ 1k。
+    /// drawStaticLayer / drawDotLayer / dropRect / tipInfo / hitKey 五处共用，⛔ 别各自写死 14k/8k。
+    static let centerYOffsetBase: CGFloat = 8
+    /// G379：popout 高亮外缘（自检断言用：baseSize.height/2 − centerYOffsetBase ≥ 此值 + 1）
+    static let popoutOuterBase: CGFloat = 65
     static let hoverDelay: TimeInterval = 1.5
 
     private var segs: [PoolColors.BandSeg] = []
@@ -756,7 +765,7 @@ final class DashMemArchView: NSView {
         let w = 46 * k
         let h = 19 * k
         let innerRingR: CGFloat = 50 - 16 / 2          // 环内缘半径
-        let cY = bounds.midY + 14 * k                   // 圆心（与 draw 同源）
+        let cY = bounds.midY + Self.centerYOffsetBase * k   // 圆心（G379：与 draw 同源常量）
         let dotDiameter = 2 * Self.dotRadiusBase * k    // 状态圆点直径
         let topY = cY - innerRingR * k - 2 * dotDiameter   // G376 环内缘底点再下移两个圆点直径（G377）
         return NSRect(x: bounds.midX - w / 2, y: topY - h, width: w, height: h)
@@ -827,7 +836,7 @@ final class DashMemArchView: NSView {
     /// 静态内容（弧段、图标、高亮、中央数值、烧瓶）→ 画进静态缓存层
     private func drawStaticLayer() {
         let k = self.k
-        let c = NSPoint(x: bounds.midX, y: bounds.midY + 14 * k)
+        let c = NSPoint(x: bounds.midX, y: bounds.midY + Self.centerYOffsetBase * k)   // G379：圆心常量同源
         let radius: CGFloat = 50 * k
         let lineW: CGFloat = 16 * k
 
@@ -950,7 +959,7 @@ final class DashMemArchView: NSView {
     /// 停靠＝正下方（烧瓶口上方）；运行/加载中顺时针绕圈（拖尾＋随速度增强的光晕）；故障红停；无挂载不画。
     private func drawDotLayer() {
         let k = self.k
-        let c = NSPoint(x: bounds.midX, y: bounds.midY + 14 * k)
+        let c = NSPoint(x: bounds.midX, y: bounds.midY + Self.centerYOffsetBase * k)   // G379：圆心常量同源
         // G372（2026-12-28 用户令）：运行状态点 —— 内缘内侧的「小卫星」
         // 停靠＝正下方（烧瓶口上方）；运行/加载中顺时针绕圈（拖尾＋随速度增强的光晕）；故障红停；无挂载不画。
         if let ds = dotSpec {
@@ -1007,7 +1016,7 @@ final class DashMemArchView: NSView {
     private func tipInfo(for key: String) -> (tip: String, anchor: NSRect)? {
         let k = self.k
         if key == "overflow" { return (overflowTip(), dropRect(k)) }
-        let c = NSPoint(x: bounds.midX, y: bounds.midY + 14 * k)
+        let c = NSPoint(x: bounds.midX, y: bounds.midY + Self.centerYOffsetBase * k)   // G379：圆心常量同源
         let radius: CGFloat = 50 * k
         var cum = 0.0
         for s in segs where s.value > 0 {
@@ -1026,7 +1035,7 @@ final class DashMemArchView: NSView {
     private func hitKey(_ p: NSPoint) -> String? {
         let k = self.k
         if dropRect(k).insetBy(dx: -2, dy: -5 * k).contains(p) { return "overflow" }
-        let c = NSPoint(x: bounds.midX, y: bounds.midY + 14 * k)
+        let c = NSPoint(x: bounds.midX, y: bounds.midY + Self.centerYOffsetBase * k)   // G379：圆心常量同源
         let radius: CGFloat = 50 * k
         let lineW: CGFloat = 16 * k
         let dx = p.x - c.x, dy = p.y - c.y

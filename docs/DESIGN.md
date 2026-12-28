@@ -1018,3 +1018,25 @@ hub 不只是观测面，它**就是**客户端眼里那一个本地模型供应
 - **不变**：宽 46k、高 19k、上底缩进 8k、圆角、线宽 1.6k、灰线稿/溢出红+浅填充、中心读数 `fr.midY`、悬停/点击热区（`dropRect` 同源，自动跟随）。
 - **读数范式暂不铺开（用户 2026-12-28 决定）**：G374 的读数主次关系范式（文字/单位 60% 底部对齐、数字首位标准尺寸·其余位 60%、3 位显示/K/M/B 进位）**本轮只保留在收起态仪表盘**（11 处，已随 1.9.48 落地），暂不向内存蓄水池、模型管理器、进程榜等其他页面铺开；实现与规则记档于 §3.65 与 `references/readout-typography.md`，待用户看效果后再定铺不铺、铺到哪。
 - **验收**：`shots_g377/{idle,run}.png`（idle 截图里停靠圆点下缘 → 梯形上缘间距 ≈ G376 的 5px + 10.8k×2 ≈ 36–37px @2x·440 宽）；自检条数不变（395 条）；装机后 1.9.51。
+
+## 3.69 弧盘顶部 popout 余量 ＋ 服务配方类别继承 ＋ 收起态生图读数（2026-12-28 用户令 · G379）
+
+- **用户报①**：多模型时被选中模型的色条向外鼓出（G369 popout），一部分被窗口顶部那条（红绿灯 / Dockolate / ▾ / 对外接入）裁掉。
+- **推导**（基准 140 宽，单位 k）：环中心半径 50k、线宽 16k ⇒ 正常外缘 58k；popout ＝ radius+3.5k、lineWidth+7k ⇒ 外缘 **65k**。旧基准高 150k、圆心 = midY+14k ⇒ 顶部富余 = 75 − 14 − 65 = **−4k**（G373 的静态缓存图大小 = bounds ⇒ 直接被切平）。
+- **修法**：`DashMemArchView.baseSize` 高 **150 → 162**；圆心偏移收成常量 `centerYOffsetBase = 8`（drawStaticLayer / drawDotLayer / dropRect / tipInfo / hitKey 五处共用，⛔ 不再各写 14k）。圆心距视图底边 81+8 = **89k ＝ 旧 75+14** ⇒ **圆心绝对位置不动**（与两侧小盘不漂），新增 12k 全给顶部：顶部富余 = 81 − 8 − 65 = **8k ≥ 1k**。popout 视觉不变（仍向外鼓出，⛔ 没缩小）。
+- **连带**：弧盘高宽比约束（`dashMemArch.heightAnchor = widthAnchor × …`）与 `dashInstrumentMetrics(...).bodyH` 从 `archW × 150/140` 改为**与 `DashMemArchView.baseSize` 同源**（162/140，单一真源）；收起态窗口高按内容拟合（`fittedDashboardHeight` 读 bodyH）自动跟上。
+- **用户报②**：Qwen-Image（ComfyUI 服务）出现时色条图标是齿轮（服务灰）、选中它右下角还是 prefill/decode。
+- **类别继承规则**（`ModelCatalog.serviceCategory`，全走 registry 数据 + ClassifyData，⛔ 不写死 ComfyUI/Qwen-Image 字面量）：服务类配方条目（`kind == "service"`）查登记表里绑定它的策略（`models[*].recipe == 配方 id`）——
+  ① 运行行 `runtimeName` 非空 ⇒ `displayModelName` 映射到策略 id（命中判定＝映射结果真在登记表里），`ModelClassifier`（带 overrides）分类；
+  ② 否则绑定策略**全部同category**才用；③ 没绑定 / 不一致 / 结构性类别（service/part）⇒ 保持 `.service`（保守）。
+  接线在 `ModelCatalog.build` 第 5b 步（运行时匹配之后）；`build` 新增可选 `registry` / `classify` 注入参数（自检夹具不依赖真实 registry；MainWindow 传当前 `hubRegistry`）。继承后驻留列表圆点色 / 色条段色 / 段图标 / 选中高亮色自动跟随 `PoolColors.model(category)` / `ModelVisuals.symbol(category)`，调用点未改。
+- **收起态生图读数**（`updateDashRuntime`：`m.media != nil` 时替代 prefill/decode/并发位）：第 1 行 `已出 N 张`（N = products ?? rounds；0 ⇒ `已出 —`）；第 2 行 `均 X 秒`（avgS，格式同 `mediaRoundSeconds`；无 ⇒ `平均 —`）；第 3 行进行中 `第 k 张 X 秒`（有步数加 ` · d/t 步`），空闲/无任务不显示。单位取 `md.kind.unit`（张/段）；三行 G374 范式渲染（`Readout.attributed` / `Readout.auto`，9.5·scale、右对齐、inkSecondary）；tooltip ＝ `mediaSummaryLine` + `mediaDetailLines` 原文（含数据来源）。⛔ 不新造数。
+- **截图 mock**：`DOCKOLATE_DASH_PICK=<条目 id / 标题或运行名子串>` 指定收起态选中哪个驻留模型（env 不在时行为与旧版一致）；`shots_g379/media.png` 用它选中演示生图模型验收右下角三行。
+- **验收**：自检 403 条（+8：popout 余量 / 圆心不动 2 条；服务配方类别继承 6 条全夹具）；`shots_g379/{idle,run,media}.png`；装机后 1.9.52。
+
+## 3.70 名字模式分隔符等价（2026-12-28 用户令 · G380）
+
+- **用户报（G379 后复核）**：`--mgmt-list` 里 `recipe:comfyui` 条目类别仍是「服务」（齿轮灰）。流水：绑在 comfyui 下的两个策略 `Qwen-Image-2.1`（→ image ✓）与 `MiniMax-H3-Image`（→ **video** ✗）——后者的 registry `modelOverrides` 是 `name: ["*h3_image*", "*minimax_h3*"]`（**下划线**），名字却是 `MiniMax-H3-Image`（**连字符**）；`Glob` 是精确子串/通配比较、不做分隔符归一 ⇒ override 没命中，落到内置 video 规则（`*minimax-h3*`）。两策略类别不一致 ⇒ §3.69 的 `serviceCategory` 兜底分支返回 nil ⇒ 条目保持 `.service`。
+- **修法**（只动 name 栏语义，数据面不改）：`MatchSpec.matches` 的 name 栏对**模式与文本两边**先过 `Glob.normSeparators`（去掉 `-` / `_` / 空格）再比——三者视为等价。`Glob.matches` 本身不变；path 栏（`Glob.matches($0, path)`）与 engine 栏（精确族名比较）语义不变；`Recipe.matches` 走自己的 `normName`，不受影响。归一化匹配是原语义的**超集**（原模式若是文本的子串/前缀/尾段，去分隔符后必然也是）⇒ 既有规则只会更宽不会更严，内置规则里成对出现的 `minimax-h3`/`minimax_h3`、`e5-`/`e5_` 之类归一后重合、无害。
+- **为什么这补上了服务配方类别继承的一环**：修后 `MiniMax-H3-Image` 命中用户 override → **image**（registry 里它的 group 本就是 image，用户数据意图如此）；两个绑定策略都是 image 且一致 ⇒ `serviceCategory` 返回 image ⇒ comfyui 条目类别「生图」，色条/图标/选中高亮自动跟随 `PoolColors.model(.image)`。⛔ 不改 registry.json（用户本机数据）；⛔ 不写死 "h3"/"MiniMax"/"Qwen-Image" 字面量进逻辑（自检夹具里可以）。
+- **验收**：自检 408 条（+5：下划线模式命中连字符名 ×2、分隔符等价不等于全匹配、path 栏语义不变、classify 走 overrides → image）；`--mgmt-list` 的 `recipe:comfyui` 类别 = 生图；`shots_g380/{idle,media}.png` 无回归；装机后 1.9.53。

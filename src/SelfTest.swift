@@ -48,6 +48,28 @@ final class SelfTest {
         eqS("配方显式声明优先", ModelClassifier.classify(
             name: "whatever", path: "/m/x", role: .main, categoryHint: "image").rawValue, "image")
 
+        // G380：名字模式分隔符等价（- / _ / 空格）——只动 MatchSpec 的 name 栏，
+        // path / engine 栏语义不变。夹具用合成 override，不依赖本机 registry。
+        check("G380：下划线模式命中连字符名（*h3_image* ↔ MiniMax-H3-Image）",
+              MatchSpec(name: ["*h3_image*"]).matches(
+                  name: "MiniMax-H3-Image", path: "", engineFamily: nil, role: .main, port: nil))
+        check("G380：下划线模式命中连字符名（*minimax_h3* ↔ 同名）",
+              MatchSpec(name: ["*minimax_h3*"]).matches(
+                  name: "MiniMax-H3-Image", path: "", engineFamily: nil, role: .main, port: nil))
+        check("G380：分隔符等价不等于全匹配（*minimax_x* 仍不命中）",
+              !MatchSpec(name: ["*minimax_x*"]).matches(
+                  name: "MiniMax-H3-Image", path: "", engineFamily: nil, role: .main, port: nil))
+        check("G380：path 栏语义不变（*/comfy_ui/* 不命中 /ComfyUI/ 路径）",
+              !MatchSpec(path: ["*/comfy_ui/*"]).matches(
+                  name: "ComfyUI", path: "/x/ComfyUI/models", engineFamily: nil, role: .main, port: nil))
+        let h3Data = ClassifyData(engineFamilies: [:], rules: [],
+                                  overrides: [ModelOverride(match: MatchSpec(name: ["*h3_image*", "*minimax_h3*"]),
+                                                            category: .image)],
+                                  useBuiltin: true)
+        eqS("G380：MiniMax-H3-Image 走 overrides → image（不是内置 video）",
+            ModelClassifier.classify(name: "MiniMax-H3-Image", path: "", role: .main,
+                                     categoryHint: nil, data: h3Data).rawValue, "image")
+
         print("== 内存估算 ==")
         let chat = MemoryEstimator.estimate(weightsGB: 16.0, category: .chat, observedGB: nil)
         eq("对话：权重 + 15% 开销", chat.gb, 18.4)
@@ -922,16 +944,16 @@ final class SelfTest {
         } else { check("JSON live.prefill_tok_s 能解析", false) }
 
         print("== G364 小仪表读数居中 + 收起态再紧凑（体高=弧高） ==")
-        check("G364 基座体高 = 弧高 190.71", abs(dashInstrumentMetrics(cardWidth: 348).bodyH - 178.0 * 150.0 / 140.0) < 0.01)
-        check("G364 900 窗体高 = 弧高 452.14", abs(dashInstrumentMetrics(cardWidth: 828).bodyH - 422.0 * 150.0 / 140.0) < 0.01)
+        check("G364 基座体高 = 弧高 205.93（G379：162/140）", abs(dashInstrumentMetrics(cardWidth: 348).bodyH - 178.0 * 162.0 / 140.0) < 0.01)
+        check("G364 900 窗体高 = 弧高 488.23（G379：162/140）", abs(dashInstrumentMetrics(cardWidth: 828).bodyH - 422.0 * 162.0 / 140.0) < 0.01)
 
         print("== G362 无标题栏抬头 + 图标呼吸感 + 展开→收起原地缩小 ==")
         check("G362 收起态默认 440 方（无标题栏 frame＝content）", dashCompactDefaultSide == 440)
-        check("G362 基座体高 = 弧高（G364：178×150/140 ≈ 190.71）", abs(dashInstrumentMetrics(cardWidth: 348).bodyH - 178.0 * 150.0 / 140.0) < 0.01)
+        check("G362 基座体高 = 弧高（G364/G379：178×162/140 ≈ 205.93）", abs(dashInstrumentMetrics(cardWidth: 348).bodyH - 178.0 * 162.0 / 140.0) < 0.01)
 
         print("== G361 图标统一白色 + 去标题 + 藏页签 + 弧带更宽 ==")
-        check("G361 基准体高 = 弧高（G364）", abs(dashInstrumentMetrics(cardWidth: 348).bodyH - 178.0 * 150.0 / 140.0) < 0.01)
-        check("G361 900 窗弧高（422×150/140 ≈ 452.14）", abs(dashInstrumentMetrics(cardWidth: 828).bodyH - 422.0 * 150.0 / 140.0) < 0.01)
+        check("G361 基准体高 = 弧高（G364）", abs(dashInstrumentMetrics(cardWidth: 348).bodyH - 178.0 * 162.0 / 140.0) < 0.01)
+        check("G361 900 窗弧高（422×162/140 ≈ 488.23）", abs(dashInstrumentMetrics(cardWidth: 828).bodyH - 422.0 * 162.0 / 140.0) < 0.01)
 
         print("== G360 收起态默认小方形 440（贴屏幕一角）==")
         eq("G360 收起态默认侧边 440", Double(dashCompactDefaultSide), 440)
@@ -939,11 +961,11 @@ final class SelfTest {
 
         print("== G359 收起态单一方形仪表盘（运行时并入四角） ==")
         let g359 = dashInstrumentMetrics(cardWidth: 348)
-        check("G359 基准体高 = 弧高（G364）", abs(g359.bodyH - 178.0 * 150.0 / 140.0) < 0.01)
+        check("G359 基准体高 = 弧高（G364）", abs(g359.bodyH - 178.0 * 162.0 / 140.0) < 0.01)
         check("G359 420 基准三列铺满 348", g359.dialW * 2 + g359.archW + g359.spacing * 2 == 348)
         check("G359 基准比例 dial 78 / arch 178", g359.dialW == 78 && g359.archW == 178)
         let g359big = dashInstrumentMetrics(cardWidth: 828)
-        check("G359 随宽缩放（900 窗：dial 更大 + 体高 = 弧高 452.14）", g359big.dialW > g359.dialW && abs(g359big.bodyH - 422.0 * 150.0 / 140.0) < 0.01)
+        check("G359 随宽缩放（900 窗：dial 更大 + 体高 = 弧高 488.23）", g359big.dialW > g359.dialW && abs(g359big.bodyH - 422.0 * 162.0 / 140.0) < 0.01)
 
         print("== G375 溢出指示图形：圆角扁梯形（烧瓶图标退役） ==")
         let t375 = DashMemArchView.trapezoidPath(in: NSRect(x: 0, y: 0, width: 46, height: 19), k: 1)
@@ -953,9 +975,55 @@ final class SelfTest {
         check("G375 梯形：上底每边缩进 8k（y=18 处右边界 < 23+20、> 23+12）",
               t375.contains(NSPoint(x: 23 + 12, y: 18)) && !t375.contains(NSPoint(x: 23 + 20, y: 18)))
 
+        print("== G379 弧盘顶部 popout 余量 + 圆心不动 + 服务配方类别继承 ==")
+        // ① 几何：popout 外缘 65k 不越界（顶部余量 ≥1k）；圆心距底边 89k＝旧 75+14（绝对位置不动）
+        check("G379 popout 外缘不越界（顶部余量 ≥1k）",
+              DashMemArchView.baseSize.height / 2 - DashMemArchView.centerYOffsetBase >= DashMemArchView.popoutOuterBase + 1)
+        check("G379 圆心绝对位置不动（距视图底边 89k ＝ 旧 75+14）",
+              abs(DashMemArchView.baseSize.height / 2 + DashMemArchView.centerYOffsetBase - 89) < 0.001)
+        // ② 服务配方类别继承（全用自检夹具，不依赖真实 registry）
+        var svcReg = HubRegistry(source: "self-test", entries: [:])
+        svcReg.entries["Acme-Image-26B"] = HubPolicyEntry(id: "Acme-Image-26B", recipe: "svc")
+        let svcData = ClassifyData.load(from: ["modelOverrides": [["match": ["name": "*acme-image*"], "category": "image"]]])
+        let svcRecipe = LaunchRecipe(id: "svc", kind: "service")
+        check("G379 服务配方 + 绑定生图策略（runtimeName 路径）⇒ image",
+              ModelCatalog.serviceCategory(recipe: svcRecipe, runtimeName: "acme_image_26b_bf16",
+                                           registry: svcReg, data: svcData) == .image)
+        check("G379 服务配方 + 绑定生图策略（无 runtimeName、绑定全一致）⇒ image",
+              ModelCatalog.serviceCategory(recipe: svcRecipe, runtimeName: nil,
+                                           registry: svcReg, data: svcData) == .image)
+        svcReg.entries["Acme-Video-3"] = HubPolicyEntry(id: "Acme-Video-3", recipe: "svc")
+        check("G379 绑定策略类别不一致 ⇒ nil（保持 .service）",
+              ModelCatalog.serviceCategory(recipe: svcRecipe, runtimeName: nil,
+                                           registry: svcReg, data: svcData) == nil)
+        check("G379 多绑定时 runtimeName 仍取映射到的那颗 ⇒ image",
+              ModelCatalog.serviceCategory(recipe: svcRecipe, runtimeName: "acme_image_26b_bf16",
+                                           registry: svcReg, data: svcData) == .image)
+        check("G379 没绑定策略 ⇒ nil",
+              ModelCatalog.serviceCategory(recipe: svcRecipe, runtimeName: nil,
+                                           registry: HubRegistry(source: "self-test", entries: [:]),
+                                           data: svcData) == nil)
+        // ③ build 接线：服务条目认领运行行后，条目类别＝被服务策略的类别
+        var svcCfg = LauncherConfig()
+        if let rec = LaunchRecipe.parse(["id": "svc", "kind": "service", "port": 8188,
+                                         "title": "Svc（生图服务）", "path": "/m/svc"]) {
+            svcCfg.recipes = [rec]
+            var svcSnap = ModelSnapshot()
+            svcSnap.rows = [ModelRow(name: "acme_image_26b_bf16", memGB: 6.0, state: .running,
+                                     note: "", port: 8188, engine: "ComfyUI")]
+            let svcEntries = ModelCatalog.build(units: [], runtime: svcSnap, config: svcCfg,
+                                                observed: ObservedMemory(), roots: [],
+                                                registry: svcReg, classify: svcData)
+            let svcEntry = svcEntries.first { $0.id == "recipe:svc" }
+            check("G379 build 接线：服务条目认领运行行后类别 = image",
+                  svcEntry?.category == .image, "得到 \(svcEntry?.category.rawValue ?? "缺条目")")
+        } else {
+            check("G379 服务配方夹具能解析", false)
+        }
+
         print("== G356 两页仪表盘合一：内存圆弧仪表 ==")
         eq("G356 圆弧仪表基准宽 140", Double(DashMemArchView.baseSize.width), 140)
-        eq("G356 圆弧仪表基准高 150", Double(DashMemArchView.baseSize.height), 150)
+        eq("G356 圆弧仪表基准高 162（G379：顶部留 popout 余量）", Double(DashMemArchView.baseSize.height), 162)
         eq("G356 圆弧悬停延时 1.5s", DashMemArchView.hoverDelay, 1.5)
         let g356segs = PoolColors.bandSegments(totalGB: 96, usedGB: 60, reserveGB: 6, wiredGB: 30, compressedGB: 4,
                                                models: [(name: "M", resident: 50, mapped: 3, color: DS.blue, icon: "text.bubble")])
@@ -965,7 +1033,7 @@ final class SelfTest {
         check("G357 圆弧仪表无内部固定宽高约束（随外部约束缩放）", g356view.constraints.filter { $0.firstAttribute == .width || $0.firstAttribute == .height }.isEmpty)
         let g357dial = DashDialView(caption: "C")
         check("G357 C 盘无内部固定宽高约束", g357dial.constraints.filter { $0.firstAttribute == .width || $0.firstAttribute == .height }.isEmpty)
-        check("G357 圆弧基准比例 150/140", abs(DashMemArchView.baseSize.height / DashMemArchView.baseSize.width - 150.0 / 140.0) < 0.001)
+        check("G357 圆弧基准比例 162/140（G379）", abs(DashMemArchView.baseSize.height / DashMemArchView.baseSize.width - 162.0 / 140.0) < 0.001)
 
         print("== G355 悬停按 key 保留 + 刻度线槽 + 箭头在仪表盘下方 ==")
         let g355 = PoolColors.bandSegments(totalGB: 96, usedGB: 60, reserveGB: 6, wiredGB: 30, compressedGB: 4,

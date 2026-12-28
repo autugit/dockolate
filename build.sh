@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="Dockolate"
 BUNDLE_ID="io.github.autugit.dockolate"
-VERSION="1.9.51"
+VERSION="1.9.53"
 BUILD_DIR="build"
 APP="$BUILD_DIR/$APP_NAME.app"
 PREV_ROOT="$HOME/Library/Application Support/Dockolate/_prev"

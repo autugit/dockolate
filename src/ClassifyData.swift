@@ -17,6 +17,15 @@ import Foundation
 /// 大小写不敏感的通配符：`*` 匹配任意串（含空）。不含 `*` 时退化为「包含」。
 /// 只支持 `*`，不引入正则引擎 —— 规则要能被非程序员读懂。
 enum Glob {
+    /// 名字分隔符等价（G380）：`-` / `_` / 空格 视为同一个东西——模式与文本两边都去掉再比。
+    /// 只给 `MatchSpec.matches` 的 **name 栏**用；path / engine 栏的匹配语义不变，
+    /// `Glob.matches` 本身也不变（其它调用方不受影响）。
+    static func normSeparators(_ s: String) -> String {
+        s.replacingOccurrences(of: "-", with: "")
+         .replacingOccurrences(of: "_", with: "")
+         .replacingOccurrences(of: " ", with: "")
+    }
+
     static func matches(_ pattern: String, _ text: String) -> Bool {
         let p = pattern.lowercased(), t = text.lowercased()
         guard !p.isEmpty else { return false }
@@ -80,7 +89,17 @@ struct MatchSpec {
         let hayName = name.lowercased()
         let tail = ((path as NSString).lastPathComponent).lowercased()
         if !self.name.isEmpty {
-            guard self.name.contains(where: { Glob.matches($0, hayName) || Glob.matches($0, tail) }) else { return false }
+            // G380：name 栏对分隔符不敏感（- / _ / 空格 等价，两边去掉再比）。
+            // 动机：registry 的 modelOverrides 用下划线写（*h3_image* / *minimax_h3*），
+            // 名字却是连字符（MiniMax-H3-Image）⇒ 精确 glob 不命中、override 失效。
+            // 归一化匹配是原语义的超集（原模式是文本的子串/前缀/尾段 ⇒ 去分隔符后必然也是），
+            // 只会更宽不会更严；path / engine 栏仍走原 Glob.matches / 精确族名比较。
+            let hayN = Glob.normSeparators(hayName)
+            let tailN = Glob.normSeparators(tail)
+            guard self.name.contains(where: {
+                let p = Glob.normSeparators($0)
+                return Glob.matches(p, hayN) || Glob.matches(p, tailN)
+            }) else { return false }
         }
         if !self.path.isEmpty {
             guard self.path.contains(where: { Glob.matches($0, path) }) else { return false }
